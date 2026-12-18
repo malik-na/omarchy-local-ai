@@ -974,7 +974,12 @@ def _raise_apple_gpu_memory(gpu, detach=False):
     raise LocalError("Couldn't determine system RAM for GPU memory limit")
   limit_gib = ram_gib * pct / 100
   current_share = _read_apple_limit_pct(limit_path)
-  if current_share is not None and round(current_share * 100) >= pct:
+  # The sysfs percentage can read at or above pct while the unreclaimable limits hold the GPU lower; writing the percentage
+  # sets every limit (asahi_set_mem_limit_pct), so write when the kernel's own accounting shows the GPU held below it.
+  effective = apple_gpu_memory(gpu.get("apple_memory_sysfs", ""), reclaimable=gpu.get("apple_reclaimable", False))
+  limits = [gib(value) for value in effective[:2] if value > 0] if effective else []
+  held_down = bool(limits) and min(limits) + 0.5 < limit_gib
+  if current_share is not None and round(current_share * 100) >= pct and not held_down:
     raise LocalError(f"The kernel already lets the GPU map {ram_gib * current_share:.1f} GiB, but it addresses {gpu['memory_gib']:.1f}")
   say(f"Raising the GPU memory limit to {limit_gib:.0f} GiB ({pct}% of RAM)")
   argv = ["pkexec" if detach else "sudo", "/usr/bin/bash", "-c", APPLE_GPU_MEMORY_SCRIPT, "omarchy-local-ai", limit_path, str(pct)]
@@ -3194,6 +3199,9 @@ def apple_vulkan_mounts():
     except ValueError:
       continue
     library = icd.get("ICD", {}).get("library_path", "") if isinstance(icd, dict) and isinstance(icd.get("ICD"), dict) else ""
+    if isinstance(library, str) and library and "/" not in library:
+      # Some distributions ship a bare soname; the loader finds it in the system directories, so mount it where it is.
+      library = next((f"{root}/{library}" for root in ("/usr/lib", "/usr/lib64", "/usr/lib/aarch64-linux-gnu", "/lib", "/lib64") if os.path.isfile(f"{root}/{library}")), library)
     if _safe_host_lib(library) and os.path.isfile(library):
       mounts.append(f"{library}:{library}:ro")
       mounts += [f"{dep}:{dep}:ro" for dep in host_library_deps(library)]
@@ -4001,7 +4009,9 @@ def _has_headroom(variant, available, gpu_free, uma_free=0.0):
   return variant["peak_gpu_gib"] <= 0 or gpu_free >= variant["peak_gpu_gib"]
 
 
-def free_memory(gpu):
+def free_memory(gpu, raised=False):
+  """What the machine can still give a new model: (host RAM available, GPU-addressable memory free).
+  `raised` judges an Apple GPU as if its runtime memory limit were already at max_memory_gib."""
   mem = meminfo()
   # Pages a GPU driver has freed wait in its pool (GPUReclaim), which MemAvailable leaves out:
   # the kernel gives them back under pressure, and the next model loads into them.
@@ -4027,7 +4037,10 @@ def free_memory(gpu):
     # together only what the device has left; `available` still guards host RAM, and unrelated
     # tmpfs is not charged to the GPU.
     memory = apple_gpu_memory(gpu.get("apple_memory_sysfs", ""), reclaimable=gpu.get("apple_reclaimable", False))
-    if memory:
+    if memory and raised:
+      bounds = [available, max(0.0, gpu["max_memory_gib"] - gib(memory[2]))]
+      gpu_free = min(bounds)
+    elif memory:
       limit, client_limit, used = memory
       bounds = [available]
       if client_limit > 0:
@@ -5226,7 +5239,8 @@ def refresh_host_mounts(rid, manifest, gpu):
     text = render_container(rid, recipe, runtime, manifest["variant"], manifest["roles"], gpu, manifest["fileset"])
   except (LocalError, KeyError, TypeError):
     return
-  if _read(quadlet_path(rid)) != text:
+  # _read strips trailing whitespace and the rendered unit ends in a newline.
+  if _read(quadlet_path(rid)) != text.strip():
     write_unit_files(rid, text)
 
 
@@ -5653,9 +5667,12 @@ def start_fit(manifest, profile):
     gpu = choose_gpu(profile, manifest.get("gpu"))
   except LocalError as error:
     return False, error.short
-  if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > gpu["memory_gib"]:
+  # After a reboot the Apple GPU's runtime limit is back at its default, below what `start`
+  # raises it to; judge the variant against the raised limit, as `_start()` will.
+  raisable = gpu["vendor"] == "apple" and bool(gpu.get("apple_limit_sysfs")) and variant["peak_gpu_gib"] <= gpu.get("max_memory_gib", 0)
+  if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > gpu["memory_gib"] and not raisable:
     return False, gpu_short_error(variant, gpu).short
-  available, gpu_free = free_memory(gpu)
+  available, gpu_free = free_memory(gpu, raised=raisable)
   if _has_headroom(variant, available, gpu_free, _uma_vram_free_gib(gpu)):
     return True, ""
   return False, "Not enough memory"
@@ -6121,7 +6138,7 @@ def held_bytes(cgroup, cgroup_root="/sys/fs/cgroup", proc="/proc"):
       gtt = fields.get("drm-memory-gtt", "").split()
       if client and gtt and gtt[0].isdigit():
         clients[(fields.get("drm-pdev", ""), client)] = int(gtt[0]) * (1024 if gtt[1:] == ["KiB"] else 2**20 if gtt[1:] == ["MiB"] else 1)
-  return held + sum(clients.values()) + _nvidia_compute_vram_bytes(pids)
+  return held + sum(clients.values()) + _nvidia_compute_vram_bytes(pids) + apple_gpu_used_bytes(proc, pids)
 
 
 def held_vram_bytes(cgroup, cgroup_root="/sys/fs/cgroup", device=None):
