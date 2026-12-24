@@ -1203,7 +1203,8 @@ with patch.object(a, "platform_name", return_value="aarch64-gb10"), patch.object
 gb10_rt = {"gpus": ["nvidia-gb10"], "run": {"devices": ["cdi-nvidia"]}}
 def gb10_profile(smi):
   with patch.object(a, "platform_name", return_value="aarch64-gb10"), patch.object(a, "amd_gpus", side_effect=lambda: []), \
-       patch.object(a, "intel_gpus", side_effect=lambda ram: []), patch.object(a, "meminfo", return_value={"MemTotal": 120 * 2**30}), \
+       patch.object(a, "intel_gpus", side_effect=lambda ram: []), patch.object(a, "apple_gpus", side_effect=lambda ram: []), \
+       patch.object(a, "meminfo", return_value={"MemTotal": 120 * 2**30}), \
        patch.object(a, "_nvidia_smi", return_value=smi):
     return a.machine_profile()["gpus"][0]
 gb10_580, gb10_unread = gb10_profile(["580.95.05"]), gb10_profile([])
