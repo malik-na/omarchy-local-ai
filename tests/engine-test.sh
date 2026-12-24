@@ -778,11 +778,50 @@ with patch.object(a, "render_container", side_effect=AssertionError("non-apple s
   a.refresh_host_mounts("rid", saved, {"vendor": "amd"})
 check("refresh_host_mounts leaves non-Apple GPUs untouched", writes == [])
 writes.clear()
-with patch.object(a, "render_container", return_value="same unit"), \
+# render_container ends the unit with a newline and _read strips it, as on a real unit file.
+with patch.object(a, "render_container", return_value="same unit\n"), \
      patch.object(a, "_read", return_value="same unit"), \
      patch.object(a, "write_unit_files", side_effect=lambda rid, text: writes.append((rid, text))):
   a.refresh_host_mounts("rid", saved, apple_u)
 check("a start leaves an up-to-date unit alone", writes == [])
+with patch.object(a, "_read", return_value='{"ICD": {"library_path": "libvulkan_asahi.so"}}'), \
+     patch.object(a, "host_library_deps", return_value=[]), \
+     patch.object(a.os.path, "isdir", return_value=False), \
+     patch.object(a.os.path, "isfile", side_effect=lambda p: p in ("/usr/share/vulkan/icd.d/asahi_icd.aarch64.json", "/usr/lib/libvulkan_asahi.so")):
+  mounts = a.apple_vulkan_mounts()
+check("an ICD that names its driver by bare soname still mounts the driver", "/usr/lib/libvulkan_asahi.so:/usr/lib/libvulkan_asahi.so:ro" in mounts, str(mounts))
+# After a reboot the sysfs limit is back at its default, below the ceiling `start` raises it to.
+reboot_gpu = dict(apple_u, memory_gib=15.5, device_memory_gib=15.5, max_memory_gib=22.9, apple_limit_sysfs="/sys/class/drm/renderD128/device/gpu_mem_limit_pct")
+reboot_profile = {"platform": "aarch64-apple", "ram_gib": 31.1, "ram_class": 32, "gpus": [reboot_gpu]}
+for peak, used, want, what in ((20, 2, True, "a model the raised limit holds starts after a reboot"),
+                               (20, 10, False, "a model the raised limit cannot hold beside what other clients committed still waits"),
+                               (25, 2, False, "a model above the raised ceiling never starts")):
+  with patch.object(a, "apple_gpu_memory", return_value=(int(15.5 * 2**30), int(15.5 * 2**30), used * 2**30)), patch.object(a, "meminfo", return_value={"MemAvailable": 24 * 2**30}):
+    fit = a.start_fit({"variant": {"peak_ram_gib": 4, "peak_gpu_gib": peak}, "gpu": "apple-m1-pro"}, reboot_profile)
+  check(f"start_fit: {what}", fit[0] is want, str(fit))
+held_root = Path(os.environ["HOME"]) / "apple-held"
+(held_root / "cg" / "unit").mkdir(parents=True)
+(held_root / "cg" / "unit" / "memory.stat").write_text("anon 268435456\n")
+(held_root / "cg" / "unit" / "cgroup.procs").write_text("20\n")
+(held_root / "proc" / "20" / "fdinfo").mkdir(parents=True)
+(held_root / "proc" / "20" / "fdinfo" / "3").write_text("drm-driver:\taurora\ndrm-client-id:\t9\ndrm-total-system:\t20 GiB\n")
+check("held_bytes counts the GPU memory an Apple client holds as drm-total-system",
+      a.held_bytes("/unit", str(held_root / "cg"), str(held_root / "proc")) == 268435456 + 20 * 2**30)
+# 32 GB Mac booted with client_mem_limit_pct=75: sysfs reads 75, but the unreclaimable limits keep the GPU at 20.8 GiB.
+raise_gpu = dict(apple_u, memory_gib=20.8, device_memory_gib=20.8, max_memory_gib=22.9, render_node="/dev/dri/renderD128",
+                 apple_limit_sysfs="/sys/class/drm/renderD128/device/gpu_mem_limit_pct")
+runs = []
+for effective, writes_expected in ((20.8, True), (24.0, False)):
+  runs.clear()
+  with patch.object(a, "_valid_apple_limit_path", return_value=True), patch.object(a, "apple_limit_writable", return_value=True), \
+       patch.object(a, "meminfo", return_value={"MemTotal": 32 * 2**30}), patch.object(a, "_read_apple_limit_pct", return_value=0.75), \
+       patch.object(a, "apple_gpu_memory", return_value=(int(effective * 2**30), int(effective * 2**30), 0)), patch.object(a, "say"), \
+       patch.object(a.subprocess, "run", side_effect=lambda argv, **kw: runs.append(argv) or type("R", (), {"returncode": 0})()):
+    try:
+      a._raise_apple_gpu_memory(dict(raise_gpu, memory_gib=effective))
+    except a.LocalError:
+      pass
+  check(f"raising the Apple GPU limit writes when the GPU addresses {effective} GiB of 24", bool(runs) is writes_expected, str(runs))
 fdinfo = Path(os.environ["HOME"]) / "apple-proc"
 for pid, fd, driver, client, total in (("10", "4", "aurora", "1", "512 MiB"), ("10", "5", "aurora", "1", "512 MiB"),
                                        ("11", "3", "aurora", "2", "1 GiB"), ("12", "3", "amdgpu", "3", "4 GiB")):
