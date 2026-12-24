@@ -12,7 +12,7 @@ FROM ${BUILD_BASE} AS build
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential cmake git ca-certificates curl busybox-static \
  && rm -rf /var/lib/apt/lists/*
-ARG COMMIT=973517be024ff8b6bbd50e0adc9e308ab2ed71b3
+ARG COMMIT=dea01b490beb0a58dfd6d4b8d37bfb8392236176
 RUN git clone https://github.com/ServeurpersoCom/acestep.cpp /src \
  && git -C /src checkout --quiet "$COMMIT" \
  && git -C /src submodule update --quiet --init --recursive

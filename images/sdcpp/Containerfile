@@ -1,14 +1,14 @@
 # stable-diffusion.cpp's sd-server, built with Vulkan for AMD and Intel GPUs, as
 # omarchy-local-ai runs it. Built from leejet/stable-diffusion.cpp at a pinned
-# commit with the patches in patches/, which are open as upstream pull
-# requests: an API key (--api-key-file, SD_API_KEY) and a clean stop on
-# SIGTERM. Everything is from Arch Linux's packages at the pinned base.
+# commit with the patch in patches/, open as an upstream pull request: a clean
+# stop on SIGTERM. The API key (--api-key-file) is upstream's own. Everything is
+# from Arch Linux's packages at the pinned base.
 
 ARG BASE=docker.io/library/archlinux@sha256:fcee73ea1b96e236248f53a213f71276cc9072d9025b58bce9915e32f19963ae
 
 FROM ${BASE} AS build
 RUN pacman -Syu --noconfirm --needed base-devel cmake git vulkan-headers vulkan-icd-loader vulkan-radeon vulkan-intel shaderc spirv-headers curl busybox
-ARG COMMIT=532d2c15c430a785a712b2d94281f04e733008a4
+ARG COMMIT=addada676a2a1f23b49c69ad416185b72b74084d
 RUN git clone https://github.com/leejet/stable-diffusion.cpp /src \
  && git -C /src checkout --quiet "$COMMIT" \
  && git -C /src submodule update --quiet --init --recursive

@@ -385,7 +385,10 @@ def cmd_bench(argv):
   rid = active["recipe_id"]
   gpu = choose_gpu(machine_profile(), active["gpu"])
   low_ram, low_gpu = [free_memory(gpu)[0]], [free_memory(gpu)[1]]
-  # A unified NVIDIA GPU has no memory counter of its own, but its driver counts by process.
+  # A unified NVIDIA GPU has no memory counter of its own, but its driver counts by process. Counting runs podman
+  # twice a second, which on a Spark with little memory left halves how fast a model reads a prompt, so it's only done
+  # where the record keeps the number.
+  count_held = gpu["vendor"] == "nvidia" and (image or voice or not gpu.get("unified"))
   held = [0]
   stop = threading.Event()
 
@@ -394,7 +397,7 @@ def cmd_bench(argv):
       ram, gpu_free = free_memory(gpu)
       low_ram.append(ram)
       low_gpu.append(gpu_free)
-      if gpu["vendor"] == "nvidia":
+      if count_held:
         held.append(nvidia_process_mib(UNIT_PREFIX + rid))
       stop.wait(0.5)
 

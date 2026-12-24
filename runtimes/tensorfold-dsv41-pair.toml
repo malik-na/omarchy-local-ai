@@ -4,9 +4,9 @@
 # tf-dsv41-lanes on the paired machine. They rendezvous over the ConnectX-7 cable (TCP on master_port) and exchange a
 # decode round's activations over RoCE on both rails. Settings are MiaAI-Lab's start.sh defaults but for
 # the engine's reserve.
-image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-dsv41@sha256:11e7275eb094d33d62bd3287ac024755b095e7b7f723213103b18b27984d0792"
+image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-dsv41@sha256:f63bc8c0655c83862eb2fc89969da78e53c6e218582e46373658b8e03f238c30"
 tier = "third-party"
-review = "reviews/tensorfold-dsv41-11e7275eb094.toml"
+review = "reviews/tensorfold-dsv41-f63bc8c0655c.toml"
 port = 8888
 # After every start the pair ran prompts at a quarter of their speed (400-900 tok/s against ~1,950) until
 # it had met most of its experts, which took minutes of real use. One prompt of 20,000 pieces of its own

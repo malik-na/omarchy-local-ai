@@ -1,10 +1,13 @@
-# DeepSeek-V4.1-Flash-1017 across two DGX Sparks (tensor parallel, TP=2) on TensorFold's native Zig engine, for
+# DeepSeek-V4.1-Flash across two DGX Sparks (tensor parallel, TP=2) on TensorFold's native Zig engine, for
 # omarchy-local-ai's paired-Spark runtime. One image serves both ranks.
 #
 # Built with CUDA 13.3's nvcc and Zig 0.17.0, then unpacked onto debian:trixie-slim with only what the ranks and
 # /opt/omarchy/prepare need:
 # - tensorfold-native (rank 0), tf-dsv41-lanes (rank 1), tf-dsv41-rank-cache, the kernel kit, and the chat template.
 # - libcublas.so.13, libcublasLt.so.13 and libnccl.so.2 (pinned by SHA-256 from NVIDIA's debian13/sbsa packages) plus rdma-core.
+# - patches/: the 1214 release's EXL3 pack keeps 13 linears (Engram's, the compressors', the indexers' keys) as F16
+#   `.weight` and names the Markov head's matrices markov_w1/w2. 02 writes them into the weight file as BF16, which is
+#   exact for this pack and refused where it is not; 01 loads them. A 1017 pack's weight file is the same as before.
 # - Python 3 with CPU-only PyTorch and tokenizers (for prepare's make_rope.py and make_token_map.py, no GPU needed).
 #
 #   podman build --format docker -t tensorfold-dsv41 images/tensorfold-dsv41   (on an aarch64 machine)
@@ -94,8 +97,9 @@ ARG TF_REF=fbbc97132cd004237d9887b8d3185896efaedc5c
 RUN git init -q /tensorfold && cd /tensorfold && git remote add origin "${TF_REPO}" && \
     git fetch -q --depth 1 origin "${TF_REF}" && git checkout -q --detach FETCH_HEAD && \
     test "$(git rev-parse HEAD)" = "${TF_REF}"
+COPY patches /omarchy-patches
 RUN cd /tensorfold && \
-    for p in /recipe/zig/patches/*.patch; do echo "applying $p"; git apply --check "$p" && git apply "$p" || exit 1; done
+    for p in /recipe/zig/patches/*.patch /omarchy-patches/01-*.patch; do echo "applying $p"; git apply --check "$p" && git apply "$p" || exit 1; done
 RUN cd /tensorfold && /opt/zig/zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Dsm=${SM} -Dcpu=${ZIG_CPU} -Doptimize=ReleaseFast \
       --prefix /opt/tf-out -j"$(nproc)" install native && \
     install -D -m 0755 /opt/tf-out/native/bin/tensorfold-native /opt/tensorfold/native/bin/tensorfold-native && \
@@ -112,7 +116,7 @@ RUN git init -q /tf-inputs && cd /tf-inputs && git remote add origin "${TF_REPO}
     git fetch -q --depth 1 origin "${INPUTS_REF}" && git checkout -q --detach FETCH_HEAD && \
     test "$(git rev-parse HEAD)" = "${INPUTS_REF}"
 RUN cd /tf-inputs && \
-    for p in /recipe/zig/patches-inputs/*.patch; do echo "applying $p"; git apply --check "$p" && git apply "$p" || exit 1; done
+    for p in /recipe/zig/patches-inputs/*.patch /omarchy-patches/02-*.patch; do echo "applying $p"; git apply --check "$p" && git apply "$p" || exit 1; done
 RUN cd /tf-inputs && /opt/zig/zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Dsm=${SM} -Dcpu=${ZIG_CPU} -Doptimize=ReleaseFast \
       --prefix /opt/inputs -j"$(nproc)" install && \
     install -D -m 0755 /opt/inputs/bin/tf-dsv41-rank-cache /opt/tensorfold/bin/tf-dsv41-rank-cache && \
