@@ -860,11 +860,15 @@ check("an ICD that names its driver by bare soname still mounts the driver", "/u
 reboot_gpu = dict(apple_u, memory_gib=15.5, device_memory_gib=15.5, max_memory_gib=22.9, apple_limit_sysfs="/sys/class/drm/renderD128/device/gpu_mem_limit_pct")
 reboot_profile = {"platform": "aarch64-apple", "ram_gib": 31.1, "ram_class": 32, "gpus": [reboot_gpu]}
 for peak, used, want, what in ((20, 2, True, "a model the raised limit holds starts after a reboot"),
+                               (9, 10, False, "a model below the current limit cannot count a raise that start skips"),
                                (20, 10, False, "a model the raised limit cannot hold beside what other clients committed still waits"),
                                (25, 2, False, "a model above the raised ceiling never starts")):
   with patch.object(a, "apple_gpu_memory", return_value=(int(15.5 * 2**30), int(15.5 * 2**30), used * 2**30)), patch.object(a, "meminfo", return_value={"MemAvailable": 24 * 2**30}):
     fit = a.start_fit({"variant": {"peak_ram_gib": 4, "peak_gpu_gib": peak}, "gpu": "apple-m1-pro"}, reboot_profile)
   check(f"start_fit: {what}", fit[0] is want, str(fit))
+with patch.object(a, "apple_gpu_memory", return_value=None), patch.object(a, "meminfo", return_value={"MemAvailable": 24 * 2**30}):
+  fit = a.start_fit({"variant": {"peak_ram_gib": 21, "peak_gpu_gib": 21}, "gpu": "apple-m1-pro"}, reboot_profile)
+  check("start_fit uses the writable limit even without GPU accounting", fit[0], str(fit))
 held_root = Path(os.environ["HOME"]) / "apple-held"
 (held_root / "cg" / "unit").mkdir(parents=True)
 (held_root / "cg" / "unit" / "memory.stat").write_text("anon 268435456\n")

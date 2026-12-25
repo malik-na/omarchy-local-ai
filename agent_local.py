@@ -746,12 +746,6 @@ def apple_memory_limits():
   return device / 100, min(device, client) / 100
 
 
-def apple_memory_share():
-  """The fraction of RAM one Apple GPU client may address: the smaller of the device-wide and
-  per-client limits."""
-  return apple_memory_limits()[1]
-
-
 def _tighter_apple_limit(a, b):
   return max(a, b) if (a == 0 or b == 0) else min(a, b)
 
@@ -4148,9 +4142,9 @@ def free_memory(gpu, raised=False):
     # together only what the device has left; `available` still guards host RAM, and unrelated
     # tmpfs is not charged to the GPU.
     memory = apple_gpu_memory(gpu.get("apple_memory_sysfs", ""), reclaimable=gpu.get("apple_reclaimable", False))
-    if memory and raised:
-      bounds = [available, max(0.0, gpu["max_memory_gib"] - gib(memory[2]))]
-      gpu_free = min(bounds)
+    if raised:
+      used = gib(memory[2]) if memory else 0
+      gpu_free = min(available, max(0.0, gpu["max_memory_gib"] - used))
     elif memory:
       limit, client_limit, used = memory
       bounds = [available]
@@ -5825,14 +5819,14 @@ def start_fit(manifest, profile):
     return False, error.short
   # After a reboot the Apple GPU's runtime limit is back at its default, below what `start`
   # raises it to; judge the variant against the raised limit, as `_start()` will.
-  raisable = gpu["vendor"] == "apple" and bool(gpu.get("apple_limit_sysfs")) and variant["peak_gpu_gib"] <= gpu.get("max_memory_gib", 0)
-  if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > gpu["memory_gib"] and not raisable:
+  needs_raise = variant["peak_gpu_gib"] > gpu["memory_gib"]
+  if needs_raise and not (gpu["vendor"] == "apple" and gpu.get("apple_limit_sysfs") and variant["peak_gpu_gib"] <= gpu.get("max_memory_gib", 0)):
     return False, gpu_short_error(variant, gpu).short
   try:
     check_tiny_only(variant, profile, gpu)
   except LocalError as error:
     return False, error.short
-  available, gpu_free = free_memory(gpu, raised=raisable)
+  available, gpu_free = free_memory(gpu, raised=needs_raise)
   if _has_headroom(variant, available, gpu_free, _uma_vram_free_gib(gpu)):
     return True, ""
   return False, "Not enough memory"
