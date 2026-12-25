@@ -25,6 +25,7 @@ import posixpath
 import pty
 import random
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -1166,7 +1167,7 @@ def pair_ssh_argv(tty=False):
 # IPv4 RoCE v2 GID at the same index, the link's own first: a Spark's QSFP port is two PCIe
 # links, each its own netdev and rail. Standard library only, so it runs unchanged on the peer.
 FABRIC_SIDE = r'''
-import ipaddress, json, os, subprocess
+import ipaddress, json, os, shutil, subprocess
 def fabric_side(peer):
   route = subprocess.run(["ip", "-o", "-4", "route", "get", peer], capture_output=True, text=True).stdout.split()
   if "dev" not in route or "src" not in route:
@@ -1201,6 +1202,22 @@ def fabric_side(peer):
     except OSError:
       return []
   return {"addr": src, "dev": dev, "hca": hca, "gid": gid, "hcas": hcas, "devs": [d for h in hcas for d in netdevs(h)]}
+def carry_prepared(base, fileset, folder, rank, keep):
+  """Gives a new generation's rank folder what the one before it holds at the paths in keep, as hard links: they
+  take no disk, and removing either generation leaves the other whole."""
+  others = [name for name in (os.listdir(base) if os.path.isdir(base) else [])
+            if name != folder and name.startswith(fileset + ".") and name.endswith(f".rank{rank}")]
+  carried = []
+  for path in keep:
+    dest = os.path.join(base, folder, path)
+    sources = [source for source in (os.path.join(base, name, path) for name in others) if os.path.isdir(source)]
+    if os.path.exists(dest) or not sources:
+      continue
+    shutil.rmtree(dest + ".carry", ignore_errors=True)
+    shutil.copytree(max(sources, key=os.path.getmtime), dest + ".carry", copy_function=os.link)
+    os.rename(dest + ".carry", dest)
+    carried.append(path)
+  return carried
 def drop_cache(root, marker):
   """Drops the page cache of every file under root's directories whose name holds marker."""
   for top in (os.listdir(root) if os.path.isdir(root) else []):
@@ -1266,6 +1283,7 @@ def data_dir():
 _FABRIC_SCOPE = {}
 exec(FABRIC_SIDE, _FABRIC_SCOPE)
 gpu_reclaim = _FABRIC_SCOPE["gpu_reclaim"]
+carry_prepared = _FABRIC_SCOPE["carry_prepared"]
 
 
 def _fabric(peer):
@@ -1593,10 +1611,24 @@ def validate_pair_runtime(where, runtime, run):
   state = pair.get("state")
   if state is not None and not (isinstance(state, str) and re.match(r"^/[a-z][a-z0-9_-]*$", state) and state not in ("/models", "/prepared", "/tmp")):
     errors.append(f"{where}.pair.state: must be one top-level path such as /state, not /models, /prepared or /tmp")
+  secret = pair.get("secret")
+  if secret is not None and not (isinstance(secret, str) and ENV_RE.match(secret) and secret != KEY_ENV and secret not in PAIR_NCCL
+                                 and not any(secret in pair[name] for name in ("env", "head_env", "worker_env") if isinstance(pair.get(name), dict))):
+    errors.append(f"{where}.pair.secret: must be the variable that names the ranks' key file, which no env table sets")
   # Without a worker command rank 1 runs the head's own invocation: its server compares the two.
   prepared = pair.get("prepared_gib")
   if prepared is not None and not (isinstance(prepared, (int, float)) and prepared > 0):
     errors.append(f"{where}.pair.prepared_gib: must be a positive number of GiB")
+  keep = pair.get("keep")
+  if keep is not None:
+    if not isinstance(keep, list) or not keep or "prepare" not in pair:
+      errors.append(f"{where}.pair.keep: must be a non-empty list of paths, beside a prepare command")
+    else:
+      for index, path in enumerate(keep):
+        if not isinstance(path, str) or not path:
+          errors.append(f"{where}.pair.keep[{index}]: must be a path in a rank's folder")
+        else:
+          _safe_relpath(path, f"{where}.pair.keep[{index}]", errors)
   for name in ("prepare", "worker"):
     command = pair.get(name)
     if command is None:
@@ -3381,6 +3413,8 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
       "Ulimit=stack=67108864:67108864",
       "Tmpfs=/tmp",
     ]
+    if runtime["pair"].get("secret"):
+      lines.append(f"Secret={pair_secret_name(rid)},type=mount,target={PAIR_SECRET_FILE},mode=0400")
     entrypoint, argv, env, _ = head_argv(runtime, recipe, variant, roles, rid)
   else:
     lines += [
@@ -3417,12 +3451,15 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
   for part in probe:
     _systemd_escape(part)
   probe_json = _systemd_escape(json.dumps(probe))
+  start_minutes = 20 if pair else 12
+  probe_seconds = 2
   lines += [
     # While loading, probe every 2s so the unit goes active as soon as the model
     # is ready; once it passes, the regular check takes over every 30s.
     "HealthStartupCmd=" + probe_json,
-    "HealthStartupInterval=2s",
-    "HealthStartupRetries=300",
+    f"HealthStartupInterval={probe_seconds}s",
+    # Even a probe refused immediately must give a pair the full 20 minutes to write its weights.
+    f"HealthStartupRetries={start_minutes * 60 // probe_seconds if pair else 300}",
     "HealthStartupSuccess=1",
     "HealthCmd=" + probe_json,
     "HealthInterval=30s",
@@ -3433,7 +3470,7 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
     "Notify=healthy",
     "",
     "[Service]",
-    f"TimeoutStartSec={20 if pair else 12}m",
+    f"TimeoutStartSec={start_minutes}m",
     f"TimeoutStopSec={STOP_TIMEOUT_SECONDS}s",
     "Restart=on-failure",
     "RestartSec=10s",
@@ -4418,6 +4455,28 @@ def head_argv(runtime, recipe, variant, roles, rid):
   return entrypoint, argv + [runtime["listen"]["host"], "127.0.0.1", runtime["listen"]["port"], str(port_for(rid))], env, skipped
 
 
+# On each rank's own tmpfs: Podman 4.9 can't make a mountpoint in /run/secrets on a read-only root.
+PAIR_SECRET_FILE = "/tmp/omarchy-pair-key"
+
+
+def pair_secret_name(rid):
+  return f"{SECRET}-pair-{rid}"
+
+
+def renew_pair_secret(rid, peer):
+  """A new key for this start, which both ranks prove to each other: in each machine's Podman
+  secret store, passed on stdin, so it's in no command line, unit or environment file."""
+  key = secrets.token_hex(32)
+  # Not --replace: Podman 4.9 fails it when there's no secret of that name yet.
+  name = pair_secret_name(rid)
+  create = ["podman", "secret", "create", name, "-"]
+  subprocess.run(["podman", "secret", "rm", name], capture_output=True)
+  result = subprocess.run(create, input=key, capture_output=True, text=True)
+  if result.returncode != 0:
+    raise LocalError(f"Couldn't store the pair's key: {result.stderr.strip()}")
+  pair_ssh(peer, f"podman secret rm {shlex.quote(name)} >/dev/null 2>&1; {shlex.join(create)}", input=key)
+
+
 def worker_name(rid):
   return f"{UNIT_PREFIX}{rid}-rank1"
 
@@ -4618,9 +4677,37 @@ def prepare_setup(rid, fileset, runtime):
   run_prepare(rid, fileset_dir(rid, fileset), folder, runtime, prepare["command"], "Preparing the model's files")
 
 
+def check_pair_disk(rid, manifest, runtime, pair, peer_data):
+  fileset = manifest["fileset"]
+  local_rank = rank_dir(rid, fileset, 0, runtime=runtime)
+  ensure_dir(local_rank)
+  peer = pair["peer"]
+  q = shlex.quote
+  prepared_gib = runtime["pair"].get("prepared_gib", 0)
+  need_disk("this machine", shutil.disk_usage(local_rank).free, prepared_shortfall(local_rank, prepared_gib))
+  # Only what this setup reuses counts as already there: its file set and its generation's rank
+  # folder, not an older generation that stays until the new setup has started.
+  target, peer_rank = peer_fileset_dir(pair, rid, fileset, peer_data), rank_dir(rid, fileset, 1, peer_data, runtime)
+  base = os.path.dirname(target)
+  free, present = (pair_ssh(peer, f"mkdir -p {q(base)} && df -B1 --output=avail {q(base)} | tail -1 && du -sbc {q(target)} {q(peer_rank)} 2>/dev/null | tail -1 | cut -f1").stdout.split() + ["0", "0"])[:2]
+  need_disk(pair["host"], int(free), sum(record["size"] for record in manifest.get("files", [])) + prepared_gib * 2**30 - int(present))
+  return local_rank, target, peer_rank
+
+
+def carry_pair(rid, fileset, runtime, peer, peer_data):
+  """An update's first setup starts from what the setup before it prepared, on both machines."""
+  keep = runtime["pair"].get("keep")
+  if not keep:
+    return
+  here = carry_prepared(os.path.join(data_dir(), "models", rid), fileset, rank_folder(fileset, 0, runtime), 0, keep)
+  there = pair_python(peer, f"carry_prepared({os.path.join(peer_data, 'models', rid)!r}, {fileset!r}, {rank_folder(fileset, 1, runtime)!r}, 1, {list(keep)!r})", timeout=120)
+  if here or there:
+    say("Keeping what the current setup already prepared")
+
+
 def pair_setup(rid, manifest, runtime, pair):
-  """Everything both ranks read before the first start: rank 0's prepared inputs here, then the
-  image, the file set and rank 1's prepared inputs on the peer."""
+  """Everything both ranks read before the first start: the image and the file set on the peer, and
+  each rank's prepared inputs, made on both machines at once."""
   fileset = manifest["fileset"]
   models = fileset_dir(rid, fileset)
   inspect = subprocess.run(["podman", "image", "inspect", "--format", "{{.Id}}", runtime["image"]], capture_output=True, text=True)
@@ -4631,23 +4718,32 @@ def pair_setup(rid, manifest, runtime, pair):
   # A first setup cancelled from here on still knows where its copies went.
   if load_installing(rid) is not None:
     update_installing(rid, pair=manifest["pair"])
-  local_rank = rank_dir(rid, fileset, 0, runtime=runtime)
-  ensure_dir(local_rank)
   peer = pair["peer"]
   peer_data = peer_data_dir(pair)
+  carry_pair(rid, fileset, runtime, peer, peer_data)
+  local_rank, target, peer_rank = check_pair_disk(rid, manifest, runtime, pair, peer_data)
+  if not runtime["pair"].get("prepare"):
+    pair_copy(runtime, pair, ident, models, target, peer_rank)
+    return
+  say("Preparing rank 0's inputs here, while the peer gets its files (minutes the first time)")
+  with concurrent.futures.ThreadPoolExecutor(1) as pool:
+    head = pool.submit(run_prepare, rid, models, local_rank, runtime, prepare_command(runtime, 0), "Preparing rank 0")
+    try:
+      pair_copy(runtime, pair, ident, models, target, peer_rank)
+      say(f"Preparing rank 1's inputs on {pair['host']}")
+      command = shlex.join(["podman", "run", "--rm", "--name", prepare_name(rid, 1), "--network", "none", *RANK_CONTAINER,
+                            "-v", f"{target}:/models:ro", "-v", f"{peer_rank}:/prepared", ident, *prepare_command(runtime, 1)])
+      stream(pair_ssh_argv() + [peer, command], f"Preparing rank 1 on {pair['host']}")
+    except BaseException:
+      subprocess.run(["podman", "rm", "-f", prepare_name(rid, 0)], capture_output=True)
+      raise
+    head.result()
+
+
+def pair_copy(runtime, pair, ident, models, target, peer_rank):
+  """The image and the file set on the peer, over the link, and an empty folder for its rank."""
+  peer = pair["peer"]
   q = shlex.quote
-  # Before writing anything: the prepared files on each Spark, and the file set on the peer.
-  prepared = runtime["pair"].get("prepared_gib", 0) * 2**30
-  need_disk("this machine", shutil.disk_usage(local_rank).free, prepared_shortfall(local_rank, runtime["pair"].get("prepared_gib", 0)))
-  # Only what this setup reuses counts as already there: its file set and its generation's rank
-  # folder, not an older generation that stays until the new setup has started.
-  target, peer_rank = peer_fileset_dir(pair, rid, fileset, peer_data), rank_dir(rid, fileset, 1, peer_data, runtime)
-  base = os.path.dirname(target)
-  free, present = (pair_ssh(peer, f"mkdir -p {q(base)} && df -B1 --output=avail {q(base)} | tail -1 && du -sbc {q(target)} {q(peer_rank)} 2>/dev/null | tail -1 | cut -f1").stdout.split() + ["0", "0"])[:2]
-  need_disk(pair["host"], int(free), sum(record["size"] for record in manifest.get("files", [])) + prepared - int(present))
-  if runtime["pair"].get("prepare"):
-    say("Preparing rank 0's inputs here (minutes the first time)")
-    run_prepare(rid, models, local_rank, runtime, prepare_command(runtime, 0), "Preparing rank 0")
   if pair_ssh(peer, f"podman image exists {q(ident)}", check=False).returncode != 0:
     say(f"Copying the runtime image to {pair['host']} over the link")
     save = subprocess.Popen(["podman", "save", runtime["image"]], stdout=subprocess.PIPE)
@@ -4658,15 +4754,15 @@ def pair_setup(rid, manifest, runtime, pair):
     pair_ssh(peer, f"podman image exists {q(ident)}")
   say(f"Copying the model files to {pair['host']} over the link (only what it lacks)")
   pair_ssh(peer, f"mkdir -p {q(target)}")
-  stream(["rsync", "-a", "--partial", "--delete", "--info=progress2", "--no-inc-recursive",
-          "-e", shlex.join(pair_ssh_argv() + ["-o", "Compression=no", "-c", "aes128-gcm@openssh.com"]),
+  ssh = shlex.join(pair_ssh_argv() + ["-o", "Compression=no", "-c", "aes128-gcm@openssh.com"])
+  # The large files eight at a time, as one SSH stream encrypts only about 1 GB/s. The rsync after it copies the
+  # rest, anything that failed here, and removes what the file set doesn't hold.
+  subprocess.run(["bash", "-c", """cd "$1" && find . -type f -size +256M -print0 |
+    xargs -0 -P 8 -I{} rsync -a --partial --relative --omit-dir-times --out-format="  sending %n" -e "$2" {} "$3" """,
+                  "copy", models, ssh, f"{peer}:{target}/"], stdin=subprocess.DEVNULL)
+  stream(["rsync", "-a", "--partial", "--delete", "--info=progress2", "--no-inc-recursive", "-e", ssh,
           f"{models}/", f"{peer}:{target}/"], f"Copying the model files to {pair['host']}")
   pair_ssh(peer, f"mkdir -p {q(peer_rank)}")
-  if runtime["pair"].get("prepare"):
-    say(f"Preparing rank 1's inputs on {pair['host']}")
-    command = shlex.join(["podman", "run", "--rm", "--name", prepare_name(rid, 1), "--network", "none", *RANK_CONTAINER,
-                          "-v", f"{target}:/models:ro", "-v", f"{peer_rank}:/prepared", ident, *prepare_command(runtime, 1)])
-    stream(pair_ssh_argv() + [peer, command], f"Preparing rank 1 on {pair['host']}")
 
 
 def _placeholders(text, values):
@@ -4687,18 +4783,23 @@ def pair_worker_start(rid):
   # Also here: systemd's restarts after a failure don't pass admission.
   pair_limits(pair["peer"])
   peer_data = peer_data_dir(pair)
+  spec = runtime["pair"]
+  # A writable rank may first fill its cache long after setup, including on a systemd restart.
+  if spec.get("state") and spec.get("prepared_gib"):
+    check_pair_disk(rid, manifest, runtime, pair, peer_data)
   peer_models = os.path.join(peer_data, "models", rid)
   # The copied file set as well as rank 1's inputs: the SSH sessions that wrote them are charged
   # outside the user manager's cgroup, so peer_headroom's reclaim doesn't reach their cache.
   pair_python(pair["peer"], f"drop_cache({peer_models!r}, '')", timeout=60)
   peer_headroom(pair["peer"], variant)
-  spec = runtime["pair"]
   def values(rank, side):
     return {"@RANK@": str(rank), "@WORLD@": str(spec["nodes"]), "@MASTER_ADDR@": here["addr"], "@MASTER_PORT@": str(spec["master_port"]),
             "@CTX@": str(variant["ctx"]), "@RDMA_DEVICES@": ",".join(side["hcas"]), "@GID_INDEX@": str(side["gid"]), "@SOCKET_IFNAME@": side["dev"]}
   def environment(rank, side, own):
     env = {**spec.get("env", {}), **spec.get(own, {})}
     env = {name: _placeholders(value, values(rank, side)) for name, value in env.items()}
+    if spec.get("secret"):
+      env[spec["secret"]] = PAIR_SECRET_FILE
     env.update(NCCL_SOCKET_IFNAME=side["dev"], NCCL_IB_HCA=",".join(side["hcas"]), NCCL_IB_GID_INDEX=str(side["gid"]))
     return env
   head = environment(0, here, "head_env")
@@ -4715,6 +4816,9 @@ def pair_worker_start(rid):
              "--network", "host", "--read-only", "--tmpfs", "/tmp", "--cap-drop", "all", "--security-opt", "no-new-privileges", "--device", "nvidia.com/gpu=all", "--device", "/dev/infiniband",
              "--ulimit", "memlock=-1:-1", "--ulimit", "stack=67108864:67108864",
              "-v", f"{peer_fileset_dir(pair, rid, fileset, peer_data)}:/models:ro", "-v", rank_mount(runtime, rank_dir(rid, fileset, 1, peer_data, runtime))]
+  if spec.get("secret"):
+    renew_pair_secret(rid, pair["peer"])
+    command += ["--secret", f"{pair_secret_name(rid)},type=mount,target={PAIR_SECRET_FILE},mode=0400"]
   if run.get("shm_size_gib"):
     command += ["--shm-size", f"{int(run['shm_size_gib'] * 1024)}m"]
   for name, value in sorted(worker.items()):
@@ -4729,7 +4833,9 @@ def pair_worker_stop(rid):
   setup = manifest.get("pair")
   if not setup:
     return
-  pair_ssh(setup["peer"], f"podman stop -t 30 {shlex.quote(worker_name(rid))}", timeout=90, check=False)
+  # Rank 0 is gone by now, so there's nothing to finish, and a rank that's still waiting for it can ignore the
+  # signal: well within the unit's own TimeoutStopSec, or systemd calls the stop failed.
+  pair_ssh(setup["peer"], f"podman stop -t {STOP_TIMEOUT_SECONDS // 3} {shlex.quote(worker_name(rid))}", timeout=90, check=False)
 
 
 def pair_remove(manifest, local_only=False):
@@ -4746,7 +4852,8 @@ def pair_remove(manifest, local_only=False):
   subprocess.run(["podman", "rm", "-f", prepare_name(rid, 0)], capture_output=True)
   try:
     base = os.path.join(peer_data_dir(setup), "models", rid)
-    command = f"podman rm -f {q(worker_name(rid))} {q(prepare_name(rid, 1))} >/dev/null 2>&1; rm -rf -- {q(base)}"
+    # One at a time: given a name that's gone, Podman 4.9 removes none of them.
+    command = f"podman rm -f {q(worker_name(rid))} >/dev/null 2>&1; podman rm -f {q(prepare_name(rid, 1))} >/dev/null 2>&1; podman secret rm {q(pair_secret_name(rid))} >/dev/null 2>&1; rm -rf -- {q(base)}"
     if setup["image_id"] not in others:
       command += f"; podman rmi {q(setup['image_id'])} >/dev/null 2>&1"
     pair_ssh(setup["peer"], command + "; true", timeout=600)
@@ -4755,6 +4862,7 @@ def pair_remove(manifest, local_only=False):
       raise LocalError(f"Can't reach {setup['host']} to remove {rid}'s copies there ({error.short}). Run remove again once it's back, "
                        f"or with --local-only if it's gone for good", short=f"{setup['host']} unreachable")
     say(f"Leaving {rid}'s copies on {setup['host']}, which can't be reached: {error.short}")
+  subprocess.run(["podman", "secret", "rm", pair_secret_name(rid)], capture_output=True)
   for path in (pair_env_path(rid), pair_setup_path(rid)):
     if os.path.exists(path):
       os.unlink(path)

@@ -149,7 +149,7 @@ da = ["edda-supertonic-voice-gb10"]
 
 # Two DGX Sparks cabled through their ConnectX-7 ports: the pair's own class, tried before either Spark's own.
 # DeepSeek V4.1 Flash decodes nearly twice as fast as GLM-5.3 Flash, leads it in every coding category and holds 1M
-# tokens. GLM-5.3, which needs 15 GiB less on each Spark and writes code edits a little faster, stays on offer behind it.
+# tokens. GLM-5.3, which needs 15 GiB less on each Spark, stays on offer behind it.
 # Voice takes the single Spark's list.
 [[class]]
 gpu = "nvidia-gb10-pair"
@@ -243,6 +243,13 @@ voice_brains = ["muse-glimmer-1.5-30b-basalt-cuda-x86", "qwen4-35b-a3b-basalt-cu
 images = ["flux2-klein-4b-sdcpp-cuda-x86", "z-image-turbo-sdcpp-cuda-x86"]
 videos = ["minimax-h3-sdcpp-cuda-x86"]
 music = ["ace-step-1.5-turbo-acestep-cuda-x86"]
+
+# The 32 GB desktop RTX 5090 takes the laptop card's first pick, by the maintainer's choice and before a measurement of
+# its own: Glimmer peaked at 18.0 GiB on the laptop at 262K.
+[[class]]
+gpu = "nvidia-rtx5090"
+vram_class = 32
+recipes = ["muse-glimmer-1.5-30b-basalt-cuda-x86"]
 
 # Qwen4 IQ4_XS reaches 128K on the 12 GB RTX 5070 Ti Laptop with 32 GB RAM by putting 29 expert layers in system RAM.
 [[class]]

@@ -12,6 +12,7 @@ python3 -I <<'PY'
 import contextlib
 import copy
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -100,6 +101,21 @@ for folder, launcher_name, server, key_name in (
       check(f"{folder} starts the peer without a key", peer.returncode == 0
             and peer.stdout.decode().rstrip("\0").split("\0") == args)
 check("at least one runtime launcher is exercised", launchers_exercised > 0)
+
+# A failed encoder must still fail the unit when the engine shuts down cleanly.
+serve = Path(os.environ["ENGINE_ROOT"]) / "images/tensorfold-dsv41/scripts/serve"
+if serve.is_file():
+  with tempfile.TemporaryDirectory() as temporary:
+    tmp = Path(temporary)
+    (tmp / "encoder").write_text('for ((i=0; i<100; i++)); do [[ -e started ]] && break; sleep 0.02; done\nexit 23\n')
+    engine = tmp / "tensorfold-dsv41"
+    engine.write_text("#!/bin/bash\ntrap 'exit 0' TERM\ntouch started\nfor ((i=0; i<100; i++)); do sleep 0.02; done\n")
+    engine.chmod(0o700)
+    script = serve.read_text().replace("/opt/omarchy/engine.env", "/dev/null").replace(
+      "/opt/venv/bin/python3 /opt/omarchy/vision/vision_encoder.py", "bash encoder").replace('/dev/tcp/127.0.0.1/${TF_DSV41_VISION_ADDR##*:}', '/dev/null')
+    env = {"PATH": f"{tmp}:{os.defpath}", "TF_DSV41_VISION_ADDR": "localhost:1", "TF_DSV41_VISION_MAX_IMAGES": "1", "TF_DSV41_VISION_MAX_ROWS": "1"}
+    result = subprocess.run(["bash", "-c", script], cwd=tmp, env=env, capture_output=True, timeout=5)
+    check("an encoder crash fails the pair even if the engine exits cleanly", (tmp / "started").exists() and result.returncode != 0, result.stderr)
 
 
 runtime = {
@@ -1916,6 +1932,9 @@ pair_text = a.render_container("paired", paired, pair_rt, paired["variant"][0], 
 pair_port = a.port_for("paired")
 check("the pair unit shares the host network and publishes nothing", "Network=host" in pair_text and "PublishPort" not in pair_text)
 check("the pair unit binds its API to loopback on the model's port", f'"--host" "127.0.0.1" "--port" "{pair_port}"' in pair_text and f"127.0.0.1:{pair_port}/health" in pair_text)
+startup_interval = int(re.search(r"HealthStartupInterval=(\d+)s", pair_text)[1])
+startup_retries = int(re.search(r"HealthStartupRetries=(\d+)", pair_text)[1])
+check("a pair's startup probes cover the entire 20-minute start limit", "TimeoutStartSec=20m" in pair_text and startup_interval * startup_retries >= 20 * 60)
 check("the pair unit mounts rank 0's inputs and reads the link from its environment file", f"models/paired/{a.rank_folder('b' * 16, 0, pair_rt)}:/prepared:ro" in pair_text and "EnvironmentFile=%h/.local/state/omarchy/agent-local/pair/paired.env" in pair_text)
 engine = a._quote(a.ENGINE)
 check("the pair unit starts and stops rank 1 with itself, run by the engine's own path",
@@ -2079,6 +2098,45 @@ check("rank 1 starts on the peer as its user, with the head's command and the sa
       and f"/home/bob/.local/state/omarchy/agent-local/data/models/paired/{'e' * 16}:/models:ro" in worker
       and f"/home/bob/.local/state/omarchy/agent-local/data/models/paired/{'e' * 16}.rank1:/state" in worker
       and worker[worker.index("f" * 64) + 1:][:2] == ["server", "serve"] and worker[-4:] == ["--host", "127.0.0.1", "--port", str(a.port_for("paired"))], repr(worker))
+# A runtime whose ranks prove a key to each other gets a new one at every start, in both secret stores only.
+keyed_rt = dict(same_rt, pair=dict(same_rt["pair"], secret="TF_RANK_SECRET_FILE"))
+check("a paired runtime may name the variable of its ranks' key file", not a.validate_runtime("keyed", keyed_rt), "\n".join(a.validate_runtime("keyed", keyed_rt)))
+for bad_secret in ("OMARCHY_LOCAL_KEY", "NCCL_SOCKET_IFNAME", "TF_RANK", "not a name", 5):
+  check(f"but not {bad_secret!r}", any("pair.secret" in error for error in a.validate_runtime("keyed", dict(same_rt, pair=dict(same_rt["pair"], secret=bad_secret)))))
+keyed_text = a.render_container("paired", paired, keyed_rt, paired["variant"][0], {"model": "model"}, pair_gpu, "b" * 16)
+check("rank 0 mounts the pair's key, and an unkeyed pair none", "Secret=omarchy-agent-local-key-pair-paired,type=mount,target=/tmp/omarchy-pair-key,mode=0400\n" in keyed_text and "omarchy-pair-key" not in same_text)
+a.write_pair_setup(dict(setup, runtime=keyed_rt))
+pair_keys = []
+for _ in range(2):
+  with patch.object(a, "pair_link", return_value=(here, there)), patch.object(a, "peer_headroom"), patch.object(a, "pair_ssh") as ssh, patch.object(a, "pair_limits"), patch.object(a, "pair_python"), \
+       patch.object(a, "peer_data_dir", return_value="/home/bob/data"), patch.object(a.subprocess, "run", return_value=SimpleNamespace(returncode=0, stderr="")) as stored:
+    a.pair_worker_start("paired")
+  pair_keys.append(stored.call_args.kwargs["input"])
+  secret_call, start_call = ssh.call_args_list
+  check("both machines store the same key, before rank 1 starts", secret_call.kwargs["input"] == pair_keys[-1] and len(pair_keys[-1]) == 64
+        and stored.call_args.args[0] == ["podman", "secret", "create", "omarchy-agent-local-key-pair-paired", "-"]
+        and secret_call.args[1].endswith("; podman secret create omarchy-agent-local-key-pair-paired -"))
+  check("each drops the last start's key first, without needing one", stored.call_args_list[-2].args[0] == ["podman", "secret", "rm", "omarchy-agent-local-key-pair-paired"]
+        and secret_call.args[1].startswith("podman secret rm omarchy-agent-local-key-pair-paired >/dev/null 2>&1; "))
+  keyed_worker, keyed_head = shlex.split(start_call.args[1]), Path(a.pair_env_path("paired")).read_text()
+  check("the key itself is in no command or environment file, only its path", pair_keys[-1] not in start_call.args[1] + keyed_head
+        and "TF_RANK_SECRET_FILE=/tmp/omarchy-pair-key" in keyed_worker and "TF_RANK_SECRET_FILE=/tmp/omarchy-pair-key\n" in keyed_head
+        and keyed_worker[keyed_worker.index("--secret") + 1] == "omarchy-agent-local-key-pair-paired,type=mount,target=/tmp/omarchy-pair-key,mode=0400"
+        and keyed_worker.index("--secret") < keyed_worker.index("f" * 64))
+check("every start has its own key", pair_keys[0] != pair_keys[1])
+with patch.object(a, "pair_ssh") as ssh:
+  a.pair_worker_stop("paired")
+check("stopping rank 1 stays within the unit's own stop limit", 0 < int(re.search(r"podman stop -t (\d+) ", ssh.call_args.args[1])[1]) <= a.STOP_TIMEOUT_SECONDS // 2, repr(ssh.call_args))
+# A pair installed while memory was busy can first write its weights much later.
+deferred = dict(same_rt, pair=dict(same_rt["pair"], prepared_gib=196))
+a.write_pair_setup(dict(setup, runtime=deferred))
+with patch.object(a, "pair_link", return_value=(here, there)), patch.object(a, "peer_headroom"), patch.object(a, "pair_limits"), patch.object(a, "pair_python"), \
+     patch.object(a, "peer_data_dir", return_value="/home/bob/data"), patch.object(a, "pair_ssh", return_value=SimpleNamespace(stdout="0 0")) as ssh, patch.object(a.shutil, "disk_usage") as disk:
+  disk.return_value.free = 0
+  raises("a delayed start checks local space before starting the peer", lambda: a.pair_worker_start("paired"), "this machine")
+  disk.return_value.free = 200 * 2**30
+  raises("a delayed start checks space on the peer too", lambda: a.pair_worker_start("paired"), "spark2")
+  check("neither shortage launches rank 1", not any("podman run" in call.args[1] for call in ssh.call_args_list))
 os.unlink(a.pair_setup_path("paired"))
 # What the peer is sent runs there on its own, with nothing of this engine beside it.
 def alone(peer, command, input=None, timeout=60, check=True):
@@ -2129,7 +2187,8 @@ with patch.object(a.subprocess, "run", side_effect=fake_prepare), patch.object(a
      patch.object(a, "pair_ssh", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")), patch.object(a, "load_installing", return_value=None), \
      patch.object(a, "peer_data_dir", return_value=peer_data):
   a.pair_setup("paired", {"fileset": "e" * 16}, pair_rt, {"peer": "10.99.1.2", "host": "spark2", "home": "/home/bob"})
-prepares = [argv for argv in ran if any(word == "prep" or " prep " in word for word in argv)]
+# Rank 0 prepares in the background, so the two come in either order.
+prepares = sorted((argv for argv in ran if any(word == "prep" or " prep " in word for word in argv)), key=lambda argv: argv[0] != "podman")
 check("prepare runs for rank 0 here and rank 1 on the peer, without network",
       len(prepares) == 2 and prepares[0][-3:] == ["prep", "0", "2"] and "none" in prepares[0]
       and "prep 1 2" in " ".join(prepares[1]) and "--network none" in " ".join(prepares[1]), repr(prepares))
@@ -2137,6 +2196,90 @@ with patch.object(a.subprocess, "run", side_effect=lambda argv, **k: SimpleNames
      patch.object(a, "pair_ssh", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")), patch.object(a, "load_installing", return_value=None), \
      patch.object(a, "peer_data_dir", return_value=peer_data):
   raises("a failed prepare stops the setup", lambda: a.pair_setup("paired", {"fileset": "e" * 16}, pair_rt, {"peer": "10.99.1.2", "host": "spark2", "home": "/home/bob"}), "Preparing rank 0")
+# Both ranks prepare at once: rank 0's is still running when rank 1's starts, and rank 1 failing stops it.
+def pair_run(fail=False):
+  order, release = [], threading.Event()
+  def run(argv, **kwargs):
+    if argv[:3] == ["podman", "run", "--rm"]:
+      release.wait(20)
+      order.append("rank 0 ends")
+    if argv[:3] == ["podman", "rm", "-f"]:
+      order.append("rank 0 stopped")
+      release.set()
+    if " prep 1 2" in " ".join(argv):
+      order.append("rank 1")
+      if fail:
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+      release.set()
+    return SimpleNamespace(returncode=0, stdout="f" * 64 + "\n", stderr="")
+  with patch.object(a.subprocess, "run", side_effect=run), patch.object(a.subprocess, "Popen"), patch.object(a, "peer_data_dir", return_value=peer_data), \
+       patch.object(a, "pair_ssh", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")), patch.object(a, "load_installing", return_value=None):
+    try:
+      a.pair_setup("paired", {"fileset": "e" * 16}, pair_rt, {"peer": "10.99.1.2", "host": "spark2", "home": "/home/bob"})
+    except a.LocalError as raised:
+      order.append(str(raised))
+  return order
+order = pair_run()
+check("rank 1 prepares while rank 0 still does, and setup waits for both", order == ["rank 1", "rank 0 ends"], repr(order))
+order = pair_run(fail=True)
+check("rank 1 failing stops rank 0", order == ["rank 1", "rank 0 stopped", "rank 0 ends", "Preparing rank 1 on spark2 failed"], repr(order))
+# The peer gets each large file in an rsync of its own, then one rsync for the rest, whose failure is the one that counts.
+base = Path(a.data_dir(), "models", "copy it")
+(base / "model").mkdir(parents=True)
+for i in range(20):
+  with open(base / "model" / f"m {i}", "wb") as handle:
+    handle.truncate(2**28 + 1)
+(base / "model" / "config.json").write_text("{}")
+far = Path(tempfile.mkdtemp())
+stand_in = far / "rsync"
+stand_in.write_text("""#!/bin/bash
+printf '%s\\n' "$@" > "$(mktemp "$0.XXXXXX")"
+[[ ! -e $0-fail ]]
+""")
+stand_in.chmod(0o755)
+copy_files = lambda: a.pair_copy(pair_rt, {"peer": "10.99.1.2", "host": "spark2"}, "id", str(base), "/there", "/rank1")
+with patch.dict(os.environ, PATH=f"{far}:{os.environ['PATH']}"), patch.object(a, "pair_ssh", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
+  copy_files()
+  calls = [path.read_text().splitlines() for path in far.glob("rsync.*")]
+  large = sorted(call[-2] for call in calls if "--relative" in call)
+  check("each large file goes to the peer by itself", large == sorted(f"./model/m {i}" for i in range(20)) and all(call[-1] == "10.99.1.2:/there/" for call in calls), repr(large))
+  check("and one more rsync settles the rest", [call[-2] for call in calls if "--delete" in call] == [f"{base}/"] and len(calls) == 21)
+  (far / "rsync-fail").touch()
+  raises("a copy that fails stops the setup", copy_files, "Copying the model files")
+# An update starts from what the setup before it prepared at the runtime's keep paths, without touching that setup.
+base = Path(a.data_dir(), "models", "carry")
+def generation(name, **files):
+  for path, data in files.items():
+    path = base / name / path.replace("__", "/")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+large = b"w" * 2**20
+generation(f"{'e' * 16}.old.rank0", engram__table=large, engram__ready=b"", weights__key__L0=large, weights__key__manifest=b"m", other__file=large)
+generation(f"{'e' * 16}.old.rank1", engram__table=b"rank 1")
+generation(f"{'d' * 16}.old.rank0", engram__table=b"other weights", extra__file=b"x")
+new = base / f"{'e' * 16}.new.rank0"
+(new / "weights").mkdir(parents=True)
+(new / "weights" / "mine").write_text("kept")
+scope = {}
+exec(a.FABRIC_SIDE, scope)
+carried = scope["carry_prepared"](str(base), "e" * 16, new.name, 0, ["engram", "weights", "extra"])
+old = base / f"{'e' * 16}.old.rank0"
+check("an update carries over the same file set's and rank's prepared files", carried == ["engram"] and sorted(p.name for p in new.iterdir()) == ["engram", "weights"] and (new / "engram" / "ready").exists(), repr(carried))
+check("carried files take no disk", (new / "engram" / "table").samefile(old / "engram" / "table"))
+check("what the new generation has already stays", [p.name for p in (new / "weights").iterdir()] == ["mine"])
+shutil.rmtree(old)
+check("removing the setup before leaves the carried files whole", (new / "engram" / "table").read_bytes() == large)
+check("a first setup has nothing to carry over", a.carry_prepared(str(base / "none"), "e" * 16, "x", 0, ["engram"]) == [])
+keeping = dict(pair_rt, pair=dict(pair_rt["pair"], keep=["engram", ".cache/digests"]))
+check("a paired runtime may keep prepared paths across updates", not a.validate_runtime("pair", keeping), "\n".join(a.validate_runtime("pair", keeping)))
+for name, value in (("outside the rank's folder", ["../other"]), ("that isn't a list", "engram"), ("that's empty", []), ("of numbers", [1])):
+  check(f"a keep list {name} is rejected", any("pair.keep" in e for e in a.validate_runtime("pair", dict(keeping, pair=dict(keeping["pair"], keep=value)))))
+check("a runtime with nothing prepared keeps nothing", any("pair.keep" in e for e in a.validate_runtime("pair", dict(keeping, pair={k: v for k, v in keeping["pair"].items() if k != "prepare"}))))
+with patch.object(a, "carry_prepared", return_value=["engram"]) as mine, patch.object(a, "pair_python", return_value=[]) as theirs:
+  a.carry_pair("paired", "e" * 16, keeping, "10.99.1.2", peer_data)
+  a.carry_pair("paired", "e" * 16, pair_rt, "10.99.1.2", peer_data)
+check("both ranks carry over their own, only when the runtime keeps something", mine.call_count == theirs.call_count == 1 and mine.call_args.args[3] == 0
+      and f"{peer_data}/models/paired" in theirs.call_args.args[1] and a.rank_folder("e" * 16, 1, keeping) in theirs.call_args.args[1], repr(theirs.call_args))
 # Disk for the prepared files is checked on both Sparks before anything is written, and
 # prepare containers carry names remove can stop.
 big = dict(pair_rt, pair=dict(pair_rt["pair"], prepared_gib=100))
@@ -2161,6 +2304,8 @@ with patch.object(a.subprocess, "run", return_value=SimpleNamespace(returncode=0
   a.pair_remove({"recipe_id": "paired", "pair": {"peer": "10.99.1.2", "host": "spark2", "home": "/home/bob", "image_id": "c" * 64}})
 check("remove stops a prepare a cancelled setup left running, here and on the peer",
       any(call.args[0] == ["podman", "rm", "-f", a.prepare_name("paired", 0)] for call in local.call_args_list) and a.prepare_name("paired", 1) in remote.call_args.args[1])
+check("remove deletes the peer's containers one at a time, as Podman 4.9 removes none when one of them is gone",
+      all(f"podman rm -f {name} >" in remote.call_args.args[1] for name in (a.worker_name("paired"), a.prepare_name("paired", 1))), remote.call_args.args[1])
 check("the pair unit keeps the container restrictions", all(line in pair_text for line in ("ReadOnly=true", "DropCapability=all", "NoNewPrivileges=true", "AddDevice=/dev/infiniband")))
 if generator:
   quadlets = Path(a.quadlet_dir())
@@ -4491,6 +4636,29 @@ raises("a missing voice language has no English fallback",
 voice_cpu_rows = {row["id"]: row for row in a.recipe_listing(voice_cat, cpu_only_profile)}
 check("recipe_listing marks the cpu voice pick as best and available on a CPU-only machine",
       voice_cpu_rows["parakeet-kokoro-voice"]["available"] and voice_cpu_rows["parakeet-kokoro-voice"]["best"], repr(voice_cpu_rows))
+
+# The images a change builds in CI.
+workflows = Path(os.environ["ENGINE_ROOT"]) / ".github"
+if (workflows / "images.py").is_file():
+  spec = importlib.util.spec_from_file_location("ci_images", workflows / "images.py")
+  ci = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(ci)
+  ci_table = json.loads((workflows / "images.json").read_text())
+  folders = {path.name for path in (workflows.parent / "images").iterdir() if path.is_dir()}
+  check("CI has runners and a check for every image, and no others", folders == {ci.folder(name) for name in ci_table}
+        and all(row["check"] and row["runners"] and set(row["runners"]) <= set(ci.RUNNERS) for row in ci_table.values()), repr(folders ^ set(ci_table)))
+  check("a change to one image builds that image", ci.changed_images(["images/gufo/Containerfile", "README.md"], ci_table, ci_table) == {"gufo"})
+  check("a change to a file other images take builds them too", ci.changed_images(["images/voice-lite/voice_cpu.py"], ci_table, ci_table) == {"voice-lite", "voice-danish-cpu"})
+  edited = dict(ci_table, sdcpp=dict(ci_table["sdcpp"], check="old"))
+  check("a change to one image's runners or check builds that image", ci.changed_images([ci.TABLE], ci_table, edited) == {"sdcpp"})
+  removed = ci_table.copy()
+  del removed["voice-lite-kokoro-cuda"]
+  check("removing a row still selects the image for the missing runner check",
+        ci.changed_images([ci.TABLE], removed, ci_table) == {"voice-lite-kokoro-cuda"})
+  check("a change to the workflow builds the sample, not everything", ci.changed_images([".github/workflows/images.yml"], ci_table, ci_table) == set(ci.SAMPLE) <= set(ci_table))
+  jobs, joined = ci.matrices({"voice-lite", "gufo"}, ci_table, ci.FORK_RUNNERS)
+  check("a multi-arch image builds per architecture and is joined, on a fork's own machines", [job["arch"] for job in jobs] == ["", "amd64", "arm64"]
+        and joined == [{"name": "voice-lite"}] and all("untrusted" in job["runner"] for job in jobs), repr(jobs))
 
 # Every image that puts Caddy in front of a server runs under a read-only root without TLS:
 # its Caddyfile must turn off admin, auto HTTPS, config persistence and storage cleaning, or
