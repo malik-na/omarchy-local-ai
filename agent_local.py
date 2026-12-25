@@ -6399,7 +6399,7 @@ def check_gpu_used(rid, variant, gpu, cgroup_root="/sys/fs/cgroup", proc="/proc"
   cgroup = unit_props(rid, "ControlGroup").get("ControlGroup", "")
   pids = cgroup_pids(cgroup, cgroup_root) if cgroup else []
   if not pids:
-    return
+    raise LocalError(f"Couldn't verify Apple GPU use for {rid} because its service reported no processes")
   held = gib(apple_gpu_used_bytes(proc, pids))
   if held < variant["peak_gpu_gib"] / 4:
     raise LocalError(

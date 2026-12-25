@@ -921,6 +921,9 @@ def model_holds(total):
   return None
 check("an Apple model holding its weights on the GPU passes", model_holds("17 GiB") is None)
 check("an Apple model that loaded holding next to no GPU memory is refused as running on the CPU", model_holds("12 MiB") == a.GPU_NOT_USED)
+with patch.object(a, "unit_props", return_value={}):
+  raises("a missing model cgroup cannot confirm Apple GPU use",
+         lambda: a.check_gpu_used("m", {"peak_gpu_gib": 18}, {"vendor": "apple"}), "Couldn't verify Apple GPU use")
 with patch.object(a, "unit_props", side_effect=AssertionError("not asked")):
   check("other GPUs and models that take no GPU memory aren't checked",
         a.check_gpu_used("m", {"peak_gpu_gib": 18}, {"vendor": "amd"}) is None and a.check_gpu_used("m", {"peak_gpu_gib": 0}, {"vendor": "apple"}) is None)
