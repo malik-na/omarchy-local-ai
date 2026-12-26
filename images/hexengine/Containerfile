@@ -22,25 +22,47 @@ RUN curl -fsSL -o /fastrpc.tar.gz "https://github.com/qualcomm/fastrpc/archive/r
  && strip --strip-unneeded /out/usr/local/lib/libcdsprpc.so.*.*.* /out/usr/local/lib/libcdsp_default_listener.so.*.*.* \
  && install -Dm644 LICENSE.txt /out/usr/share/licenses/fastrpc/LICENSE.txt
 
+FROM ${BASE} AS hexengine
+ARG BUILD=0.3.2
+ARG COMMIT=b7bcc082e4d68c8be7d38c7d1f95271ecba4224c
+ARG HEXENGINE_SHA256=8e57eb32eadb89a5c5bb78b84a07b2d9ad3cea8c46b384927abfa8b7f7b0aa1f
+ARG BLOOD=0.0.19
+ARG BLOOD_SHA256=248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends clang lld libc6-dev git curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+RUN mkdir /blood \
+ && curl -fsSL -o /blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-arm64.tar.gz" \
+ && echo "$BLOOD_SHA256  /blood.tar.gz" | sha256sum -c - \
+ && tar -xzf /blood.tar.gz -C /blood \
+ && rm /blood.tar.gz
+RUN git init -q /src \
+ && cd /src \
+ && git fetch -q --depth 1 https://github.com/abdelkareemkobo/hexengine "$COMMIT" \
+ && git checkout -q FETCH_HEAD \
+ && install -Dm644 -t /out/usr/share/licenses/hexengine LICENSE THIRD_PARTY_NOTICES.md \
+ && cd experiments/blood-host \
+ && export PATH="/blood:$PATH" \
+ && blood pkg fetch \
+ && mkdir -p /out/usr/local/bin \
+ && blood build packages/hexnpu_serve/src/hexnpu.blood --release --opt 3 --lto thin -o /out/usr/local/bin/hexnpu
+# The code that runs on the NPU comes from the release: its compiler only runs on x86. Building dsp/ at
+# COMMIT with ghcr.io/snapdragon-toolchain/arm64-linux:v0.8 gives the same file, byte for byte.
+RUN mkdir /release \
+ && curl -fsSL -o /release.tar.gz "https://github.com/abdelkareemkobo/hexengine/releases/download/v$BUILD/hexengine-linux-aarch64.tar.gz" \
+ && echo "$HEXENGINE_SHA256  /release.tar.gz" | sha256sum -c - \
+ && tar -xzf /release.tar.gz -C /release \
+ && install -Dm644 -t /out/usr/local/share/hexengine /release/share/hexengine/libhex2_skel.so
+
 FROM ${BASE}
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libyaml-0-2 libbsd0 curl ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=fastrpc /out/ /
-ARG BUILD=0.3.2
-ARG HEXENGINE_SHA256=8e57eb32eadb89a5c5bb78b84a07b2d9ad3cea8c46b384927abfa8b7f7b0aa1f
-RUN mkdir /tmp/hexengine \
- && cd /tmp/hexengine \
- && curl -fsSL -o hexengine.tar.gz "https://github.com/abdelkareemkobo/hexengine/releases/download/v${BUILD}/hexengine-linux-aarch64.tar.gz" \
- && echo "$HEXENGINE_SHA256  hexengine.tar.gz" | sha256sum -c - \
- && tar -xzf hexengine.tar.gz \
- && install -m755 bin/hexnpu /usr/local/bin/ \
- && install -Dm644 -t /usr/local/share/hexengine share/hexengine/libhex2_skel*.so \
- && install -Dm644 -t /usr/share/licenses/hexengine LICENSE THIRD_PARTY_NOTICES.md \
- && cd / \
- && rm -rf /tmp/hexengine \
- && ldconfig \
+COPY --from=hexengine /out/ /
+RUN ldconfig \
  && ln -s /vendor/dsp/cdsp /usr/lib/dsp
+ARG BUILD=0.3.2
 
 # The host supplies the machine's DSP shell and libraries read-only at /vendor/dsp.
 ENV HEXENGINE_SKEL_DIR=/usr/local/share/hexengine \
