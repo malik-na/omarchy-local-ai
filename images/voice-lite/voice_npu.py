@@ -77,7 +77,7 @@ class HexEngine:
       threading.Thread(target=self._transcribe, args=(np.zeros(SAMPLE_RATE // 2, np.float32),), daemon=True).start()
 
   def transcribe(self, samples: np.ndarray, sample_rate: int) -> tuple[str, str]:
-    if sample_rate != SAMPLE_RATE:
+    if samples.size and sample_rate != SAMPLE_RATE:
       count = round(samples.size * SAMPLE_RATE / sample_rate)
       samples = np.interp(np.arange(count) * sample_rate / SAMPLE_RATE, np.arange(samples.size), samples)
     texts = []
