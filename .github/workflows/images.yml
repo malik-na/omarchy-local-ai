@@ -142,7 +142,7 @@ jobs:
             target=(--target cuda)
           fi
           context="images/$directory"
-          case $NAME in voice-cuda|voice-rocm|voice-danish-cpu) context=images ;; esac
+          case $NAME in voice-cuda|voice-rocm|voice-danish-cpu|voice-npu) context=images ;; esac
           read -ra cache <<<"$CACHE"
           docker buildx build --pull --load --provenance=false "${cache[@]}" "${target[@]}" -t "$TAG" -f "images/$directory/Containerfile" \
             --label org.opencontainers.image.source="$SOURCE" \
