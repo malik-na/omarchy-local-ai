@@ -32,5 +32,6 @@
   "voice-danish-cpu": {"runners": ["amd64", "arm64"], "check": "command -v espeak-ng && voice-server --help && PYTHONPATH=/usr/bin python3 -c 'import voice_cpu, sherpa_onnx; from scipy.signal import resample_poly'"},
   "voice-lite": {"runners": ["amd64", "arm64"], "check": "command -v voice-server >/dev/null && voice-server --help >/dev/null && python3 -c 'import sherpa_onnx, onnxruntime, numpy' && command -v espeak-ng >/dev/null"},
   "voice-lite-kokoro-cuda": {"runners": ["amd64"], "check": "voice-server --help && python3 -c 'import onnxruntime as ort; assert \"CUDAExecutionProvider\" in ort.get_available_providers(); ort.preload_dlls(directory=\"\")'"},
+  "voice-npu": {"runners": ["arm64"], "check": "command -v espeak-ng && hexnpu help && voice-server --help && PYTHONPATH=/usr/bin python3 -c 'import voice_npu, onnxruntime, sherpa_onnx'"},
   "voice-rocm": {"runners": ["amd64"], "check": "voice-server --help && PYTHONPATH=/usr/bin python3 -c 'import onnxruntime, sherpa_onnx, voice_gpu, torch; from transformers import pipeline; assert torch.version.hip'"}
 }
