@@ -312,9 +312,9 @@ with (patch.object(a, "load_catalog", return_value=cards_cat), patch.object(a, "
       patch.object(a, "local_held_vram_gib", return_value=0.0), patch.object(a, "load_measurement", return_value={}), patch.object(a, "detach_use", return_value=0) as detached):
   a.cmd_use(["cards", "--detach"])
   placed = detached.call_args.kwargs
-  a.cmd_use(["cards", "--detach", "--gpu", "nvidia-rtx4090"])
-  check("use sets up on the card with room, and --gpu keeps to the one it names",
-        placed["gpu"] is nv_small and placed["variant"]["ctx"] == 65536 and detached.call_args.kwargs["gpu"] is nv_big, repr(placed))
+  check("use sets up on the card with room", placed["gpu"] is nv_small and placed["variant"]["ctx"] == 65536, repr(placed))
+  raises("--gpu keeps to the card it names, even one without room",
+         lambda: a.cmd_use(["cards", "--detach", "--gpu", "nvidia-rtx4090"]), "needs 11 GiB of GPU memory, and other apps leave 6.0 GiB")
 
 with patch.object(a, "platform_name", return_value="aarch64-n1x"), patch.object(a, "amd_gpus", return_value=[]), patch.object(a, "intel_gpus", return_value=[]), patch.object(a, "meminfo", return_value={"MemTotal": 120 * 2**30}), \
      patch.object(a, "_nvidia_smi", return_value=[]):
@@ -670,6 +670,16 @@ with patch.object(a, "home", return_value=str(qcom)), patch.object(a, "write_sta
   check("a matching DSP mount needs no further reload",
         a._start(start_model, npu_catalog, npu_profile) == 0 and not any(c.args[0] == "daemon-reload" for c in ctl.call_args_list))
 
+# A 32 GB Arc 140V gets Inkling with 64K unless asked for more: 131K took its desktop down (#220).
+inkling = a.load_catalog().recipes["inkling-2-mini-llamacpp"]
+for family, ctx, want in (("intel-arc-140v", None, 65536), ("intel-arc-140v", 131072, 131072), ("intel-arc-b390", None, 131072)):
+  igpu = {"vendor": "intel", "family": family, "memory_gib": 23.1, "max_memory_gib": 23.1, "unified": True}
+  laptop = {"platform": "x86", "ram_gib": 30.8, "ram_class": 32, "gpus": [igpu]}
+  picked = a.pick_variant(inkling, laptop, igpu, ctx)[0]
+  check(f"Inkling on a 32 GB {family} with ctx {ctx} gets {want}", picked["ctx"] == want, repr(picked))
+  with patch.object(a, "free_memory", return_value=(28.0, 23.0)):
+    check(f"Voice picks the same Inkling on a 32 GB {family} with ctx {ctx}", a.voice_variant(inkling, picked, laptop, igpu, ctx)["ctx"] == want)
+
 # Weak display-only AMD iGPUs (< 8 CUs, e.g. Radeon 610M / gfx1036) are excluded, while
 # compute-capable APUs and discrete AMD cards remain.
 kfd = Path(os.environ["HOME"]) / "amd-kfd"
@@ -1008,6 +1018,13 @@ check("status_record reports vram_total_gib, vram_free_gib and vram_device on a 
 check("gpu_used_gib uses peak_gpu_gib for media models and observed gpu_used_gib for text models",
       a.gpu_used_gib({"recipe": {"kind": "music"}, "variant": {"peak_ram_gib": 4, "peak_gpu_gib": 8}, "observed": {"gpu_used_gib": 0.2}}) == 8
       and a.gpu_used_gib({"recipe": {"kind": "text"}, "variant": {"peak_ram_gib": 4, "peak_gpu_gib": 23.3}, "observed": {"gpu_used_gib": 22.9}}) == 22.9)
+
+# With two GPUs and nothing measured on either, a model is offered in its build for the stronger one.
+hybrid_nvidia = {"vendor": "nvidia", "family": "nvidia-rtx5070-ti-laptop", "memory_gib": 12.0, "max_memory_gib": 12.0, "vram_class": 12, "compute_cap": "12.0", "unified": False}
+hybrid_intel = {"vendor": "intel", "family": "intel-arc-140v", "memory_gib": 23.1, "max_memory_gib": 23.1, "unified": True}
+hybrid = {"platform": "x86", "ram_gib": 62.0, "ram_class": 64, "gpus": [hybrid_intel, hybrid_nvidia]}
+upscalers = {row["id"] for row in a.recipe_listing(a.load_catalog(), hybrid) if row["kind"] == "upscale" and row["available"]}
+check("a laptop with Intel and NVIDIA graphics is offered the NVIDIA upscaler", upscalers == {"realesrgan-x4plus-nvidia"}, repr(upscalers))
 
 cdi_rt = {"run": {"devices": ["cdi-nvidia"]}}
 check("device_lines binds the selected discrete NVIDIA card by UUID and keeps all for unified NVIDIA",
@@ -1532,6 +1549,9 @@ first_set = a.materialize("swap", [old], {"model": "w/model.gguf"})
 second_set = a.materialize("swap", [new], {"model": "w/model.gguf"})
 check("each file set gets its own directory", first_set != second_set)
 check("setting up a new file set leaves the previous one intact", Path(a.fileset_dir("swap", first_set), "w/model.gguf").read_bytes() == b"old")
+a.prune_filesets("swap", second_set)
+a.prune_blobs({a.blob_path(old), a.blob_path(new)})
+check("pruning weights keeps the ones a file set links", [os.path.exists(a.blob_path(record)) for record in (old, new)] == [False, True])
 
 # Exercise typed unit generation, then the real Quadlet parser without starting services.
 hostile = '50% $HOME "quoted space" \\tail'
@@ -2349,6 +2369,8 @@ keyfile = dict(runtime, inputs=dict(runtime["inputs"], key={"file_arg": "--api-k
 check("switching an installed model to a key file is a settings-only update",
       update_for(recipe, keyfile) == {"image": False, "weights": False, "settings": True, "download_bytes": None}
       and a.update_download_bytes(manifest, recipe, keyfile) == 0)
+opted = dict(recipe, hardware=[dict(hw, opt_in_ctx=manifest["variant"]["ctx"]) for hw in recipe["hardware"]])
+check("a context that becomes opt-in is no update for a model that has it", update_for(opted, runtime) is None)
 bad_keyfile = dict(keyfile, inputs=dict(keyfile["inputs"], model={"file_arg": "--model"}))
 check("only the key can map a file argument", any("only the key" in error for error in a.validate_runtime("server", bad_keyfile)))
 override_keyfile = dict(recipe, server={"args": ["--api-key-file=/models/other"]})
@@ -2897,6 +2919,16 @@ with tempfile.TemporaryDirectory() as fake_overlay:
   check("ensure_image stops promptly on cancel and cleans its temp dir", cancelled_ok and elapsed < 5.0 and child_terminated and not list(Path(a.data_dir(), "staging").glob("podman-pull-*")) and a.load_installing("puller-cancel").get("pull_tmp") == "", f"cancelled={cancelled_ok} elapsed={elapsed:.2f}s rc={spawned_procs[0].returncode if spawned_procs else None}")
   a.clear_installing("puller-cancel")
 
+# A first setup on a card that other apps leave too little of stops before it downloads (#200).
+for free_vram, held, present, sets_up in ((13.6, 0, None, False), (15.2, 0, None, True), (4.0, 11.5, None, True), (13.6, 0, {}, True)):
+  with patch.object(a, "load_catalog", return_value=cat), patch.object(a, "machine_profile", return_value=card_profile), patch.object(a, "recipe_gpu", return_value=card_16), patch.object(a, "compatibility", return_value=(full_variant, "")), patch.object(a, "free_memory", return_value=(40.0, free_vram)), patch.object(a, "local_held_vram_gib", return_value=held), patch.object(a, "load_model", return_value=present), patch.object(a, "raise_gpu_memory"), patch.object(a, "Lock"), patch.object(a, "_use_setup", return_value=0) as setup, patch.object(a, "write_status"):
+    if sets_up:
+      a.cmd_use([rid])
+    else:
+      raises("a card without room for a new model is refused with what it has", lambda: a.cmd_use([rid]), "needs 15 GiB of GPU memory, and other apps leave 13.6 GiB")
+    check(f"{free_vram} GiB free and {held} held {'sets up' if sets_up else 'stops before the download'}{'' if present is None else ' again'}", setup.called == sets_up)
+  a.clear_installing(rid)
+
 # _use_setup pulls the runtime image in parallel with missing weight downloads, and cancels the sibling on failure.
 missing_file = [{"repo": "org/m", "revision": "a" * 40, "path": "model.gguf", "dest": "model.gguf", "size": 1024, "sha256": "c" * 64, "license": "mit"}]
 barrier = threading.Barrier(2, timeout=3)
@@ -2909,6 +2941,17 @@ a.clear_installing(rid)
 with patch.object(a, "load_catalog", return_value=cat), patch.object(a, "machine_profile", return_value=profile), patch.object(a, "compatibility", return_value=(variant, "")), patch.object(a, "load_model", return_value=None), patch.object(a, "preflight"), patch.object(a, "build_artifacts", return_value=(missing_file, {"model": "model.gguf"})), patch.object(a, "expected_image_layers", return_value={"aaaaaaaaaaaa": 512}), patch.object(a, "materialize", side_effect=par_materialize), patch.object(a, "ensure_image", side_effect=par_ensure_image), patch.object(a, "ensure_key", return_value="test-key"), patch.object(a, "unit_active", return_value=False), patch.object(a, "check_headroom", side_effect=a.LocalError(a.NOT_ENOUGH_MEMORY)), patch.object(a, "write_unit_files"), patch.object(a, "refresh_list_cache"), patch.object(a, "write_status"), patch.object(a, "prune_filesets"):
   check("_use_setup runs weight downloads and runtime image pull concurrently", a.cmd_use([rid]) == 0)
 a.clear_installing(rid)
+
+# An update drops the weights it replaced once the new setup runs, and keeps them when it doesn't start.
+replaced = {"dest": "w/model.gguf", "size": 3, "sha256": hashlib.sha256(b"replaced").hexdigest()}
+for fails in (True, False):
+  plant(replaced, b"old")
+  with patch.object(a, "load_catalog", return_value=cat), patch.object(a, "machine_profile", return_value=profile), patch.object(a, "compatibility", return_value=(variant, "")), patch.object(a, "load_model", return_value={"files": [replaced]}), patch.object(a, "known_models", return_value=[]), patch.object(a, "preflight"), patch.object(a, "build_artifacts", return_value=(missing_file, {"model": "w/model.gguf"})), patch.object(a, "materialize", return_value="a" * 16), patch.object(a, "ensure_image"), patch.object(a, "ensure_key", return_value="test-key"), patch.object(a, "activate", side_effect=a.LocalError("no start") if fails else lambda manifest, *_, **__: manifest.update(observed={"load_seconds": 1})), patch.object(a, "memory_used_gib", return_value=1), patch.object(a, "save_model"), patch.object(a, "prune_filesets"), patch.object(a, "prune_image"), patch.object(a, "refresh_list_cache"), patch.object(a, "write_status"):
+    if fails:
+      raises("an update that doesn't start fails", lambda: a.cmd_use([rid]), "no start")
+    else:
+      a.cmd_use([rid])
+  check(f"an update {'that fails keeps' if fails else 'drops'} the weights it replaces", os.path.exists(a.blob_path(replaced)) == fails)
 
 # Setting up a model whose runtime prepares files asks for their room before the download, less what an earlier try wrote.
 prep_rt_id = cat.recipes[rid]["runtime"]
@@ -4547,6 +4590,7 @@ with tempfile.TemporaryDirectory() as udir:
   key_file.chmod(0o600)
   stub = ud / "stub-upscaler"
   # Copy input PNG to output path (simulates realesrgan-ncnn-vulkan -i IN -o OUT).
+  # While the "slow" file exists, note the process and hang like a long upscale instead.
   stub.write_text(
     "#!/bin/sh\n"
     "IN=''; OUT=''\n"
@@ -4557,6 +4601,7 @@ with tempfile.TemporaryDirectory() as udir:
     "    *) shift ;;\n"
     "  esac\n"
     "done\n"
+    f"[ -e '{ud}/slow' ] && echo $$ >>'{ud}/pids' && exec sleep 60\n"
     "cp \"$IN\" \"$OUT\"\n"
   )
   stub.chmod(0o700)
@@ -4600,57 +4645,24 @@ with tempfile.TemporaryDirectory() as udir:
     out_png = ud / "sample_out.png"
     in_png.write_bytes(tiny_png)
 
-    # Test resolve_endpoint & HTTP POST /v1/images/upscale against upscale-server.
-    # Persisted manifests store manifest["gpu"] as a family string matching profile.gpus[].family.
-    local_igpu_manifest = {
-      "recipe": upscale_rec, "gpu": "amd-strix-point",
-      "profile": {"gpus": [{"family": "amd-strix-point", "vendor": "amd", "unified": True}]},
-    }
-    local_dgpu_manifest = {
-      "recipe": upscale_rec, "gpu": "nvidia-blackwell",
-      "profile": {"gpus": [{"family": "nvidia-blackwell", "vendor": "nvidia", "unified": False}]},
-    }
-    fresh_ms = int(time.time() * 1000)
-    remote_net = {
-      "updated_ms": fresh_ms,
-      "hosts": {"gpu5090": {"dns": "gpu5090.ts.net"}},
-      "models": {
-        "gpu5090/nomos8k-sc-4x": {
-          "recipe": "nomos8k-sc-4x", "host": "gpu5090", "dns": "gpu5090.ts.net",
-          "kind": "upscale", "paired": True, "unit": "active", "offline": "",
-          "endpoint": f"http://127.0.0.1:{uport}/v1", "ram_total_gib": 128,
-        },
-      },
-    }
-    remote_cfg = {"gpu5090": {"host": "gpu5090", "dns": "gpu5090.ts.net"}}
-    active_props = {"ActiveState": "active"}
-    with patch.object(a, "known_models", return_value=["nomos8k-sc-4x"]), \
-         patch.object(a, "load_model", return_value=local_igpu_manifest), \
-         patch.object(a, "unit_props", return_value=active_props), \
-         patch.object(a, "warming", return_value=False), \
+    # resolve prints a running model's endpoint, which takes POST /v1/images/upscale.
+    unit = {"ActiveState": "active"}
+    def resolve(*argv):
+      out, err = io.StringIO(), io.StringIO()
+      with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+        a.cmd_resolve(["upscale", *argv])
+      return json.loads(out.getvalue()), out.getvalue(), err.getvalue()
+    installed = {"nomos8k-sc-4x": {"recipe": upscale_rec}, "writer": {"recipe": {}}}
+    with patch.object(a, "known_models", return_value=list(installed)), \
+         patch.object(a, "load_model", side_effect=installed.get), \
+         patch.object(a, "unit_props", side_effect=lambda *args: unit), \
          patch.object(a, "port_for", return_value=uport), \
-         patch.object(a, "ensure_key", return_value="upscale-test-secret-key"), \
-         patch.object(a, "key_path", return_value=str(key_file)), \
-         patch.object(a, "load_remotes", return_value=remote_cfg), \
-         patch.object(a, "load_network", return_value=remote_net), \
-         patch.object(a, "remote_key_path", return_value=str(key_file)):
-      chosen_auto = a.resolve_endpoint("upscale")
-      check("resolve_endpoint prefers paired remote firepower over local iGPU",
-            chosen_auto["label"] == "gpu5090/nomos8k-sc-4x" and chosen_auto["key_file"] == str(key_file))
-      chosen_local = a.resolve_endpoint("upscale", local_only=True)
-      check("resolve_endpoint --local selects local upscaler",
-            chosen_local["label"] == "nomos8k-sc-4x")
-      chosen_host = a.resolve_endpoint("upscale", host="gpu5090")
-      check("resolve_endpoint --host selects named paired host",
-            chosen_host["label"] == "gpu5090/nomos8k-sc-4x")
-      buf = io.StringIO()
-      with patch.object(sys, "stdout", buf):
-        rc = a.cmd_resolve(["upscale"])
-      resolved_json = json.loads(buf.getvalue())
-      check("cmd_resolve outputs endpoint and key_file without leaking secret key",
-            rc == 0 and resolved_json["label"] == "gpu5090/nomos8k-sc-4x"
-            and resolved_json["key_file"] == str(key_file)
-            and "upscale-test-secret-key" not in buf.getvalue())
+         patch.object(a, "key_path", return_value=str(key_file)):
+      resolved_json, printed, _ = resolve()
+      check("resolve prints a running model's endpoint and key file, not the key",
+            resolved_json == {"label": "nomos8k-sc-4x", "endpoint": f"http://127.0.0.1:{uport}/v1", "key_file": str(key_file)}
+            and "upscale-test-secret-key" not in printed)
+      raises("resolve takes only a model of the kind asked for", lambda: a.cmd_resolve(["upscale", "--model", "writer"]), "not an installed upscale model")
       req = a.urllib.request.Request(
         f"{resolved_json['endpoint']}/images/upscale?format=png",
         data=tiny_png,
@@ -4716,49 +4728,62 @@ with tempfile.TemporaryDirectory() as udir:
       finally:
         conn.close()
 
-    # Local discrete GPU wins when ready, but an activating or warming local discrete GPU falls back to active remote.
-    with patch.object(a, "known_models", return_value=["nomos8k-sc-4x"]), \
-         patch.object(a, "load_model", return_value=local_dgpu_manifest), \
-         patch.object(a, "unit_props", return_value=active_props), \
-         patch.object(a, "warming", return_value=False), \
+      # A client that leaves takes its upscale with it, whether that is running or waiting its turn.
+      def post_upscale():
+        client = a.http.client.HTTPConnection("127.0.0.1", uport, timeout=10)
+        client.request("POST", "/v1/images/upscale", body=tiny_png, headers={"Authorization": "Bearer upscale-test-secret-key"})
+        return client
+      def wait_until(condition):
+        deadline = time.monotonic() + 5
+        while not condition() and time.monotonic() < deadline:
+          time.sleep(0.02)
+        return condition()
+      slow, pids = ud / "slow", ud / "pids"
+      slow.touch()
+      running = post_upscale()
+      wait_until(lambda: pids.exists() and pids.read_text().endswith("\n"))
+      slow_pid = int(pids.read_text())
+      waiting = post_upscale()
+      time.sleep(0.3)
+      waiting.close()
+      time.sleep(0.5)
+      slow.unlink()
+      following = post_upscale()
+      time.sleep(0.3)
+      check("upscale-server keeps working for a connected client when a waiting one leaves", Path(f"/proc/{slow_pid}").exists())
+      running.close()
+      check("upscale-server kills the upscale of a client that disconnects", wait_until(lambda: not Path(f"/proc/{slow_pid}").exists()))
+      started = time.monotonic()
+      fresp = following.getresponse()
+      check("upscale-server gives the slot of a waiting client that left to the next, which starts once the running one is cancelled",
+            fresp.status == 200 and fresp.read().startswith(b"\x89PNG") and time.monotonic() - started < 2)
+      following.close()
+
+    # A stopped or still starting model is started and waited for.
+    def fake_start(argv):
+      unit["started"] = argv
+      print("Started")
+      return 0
+    with patch.object(a, "known_models", return_value=list(installed)), \
+         patch.object(a, "load_model", side_effect=installed.get), \
+         patch.object(a, "unit_props", side_effect=lambda *args: unit), \
          patch.object(a, "port_for", return_value=uport), \
-         patch.object(a, "ensure_key", return_value="upscale-test-secret-key"), \
          patch.object(a, "key_path", return_value=str(key_file)), \
-         patch.object(a, "load_remotes", return_value=remote_cfg), \
-         patch.object(a, "load_network", return_value=remote_net), \
-         patch.object(a, "remote_key_path", return_value=str(key_file)):
-      chosen_dgpu = a.resolve_endpoint("upscale")
-      check("resolve_endpoint keeps local discrete GPU over remote",
-            chosen_dgpu["label"] == "nomos8k-sc-4x")
-
-    with patch.object(a, "known_models", return_value=["nomos8k-sc-4x"]), \
-         patch.object(a, "load_model", return_value=local_dgpu_manifest), \
-         patch.object(a, "unit_props", return_value={"ActiveState": "activating"}), \
-         patch.object(a, "warming", return_value=False), \
-         patch.object(a, "load_remotes", return_value=remote_cfg), \
-         patch.object(a, "load_network", return_value=remote_net), \
-         patch.object(a, "remote_key_path", return_value=str(key_file)):
-      chosen_while_starting = a.resolve_endpoint("upscale")
-      check("resolve_endpoint skips activating local model in favor of ready remote",
-            chosen_while_starting["label"] == "gpu5090/nomos8k-sc-4x")
-      raises("resolve_endpoint --local reports activating model as starting",
-             lambda: a.resolve_endpoint("upscale", local_only=True), "still starting")
-
-    # Stale network.json triggers write_network refresh so stopped/newly-started remotes update cleanly.
-    stale_net = dict(remote_net, updated_ms=0)
-    with patch.object(a, "known_models", return_value=[]), \
-         patch.object(a, "load_remotes", return_value=remote_cfg), \
-         patch.object(a, "load_network", return_value=stale_net), \
-         patch.object(a, "write_network", return_value=remote_net) as refreshed, \
-         patch.object(a, "remote_key_path", return_value=str(key_file)):
-      chosen_refreshed = a.resolve_endpoint("upscale")
-      check("resolve_endpoint refreshes stale network.json before selecting remote",
-            refreshed.called and chosen_refreshed["label"] == "gpu5090/nomos8k-sc-4x")
-
-    with patch.object(a, "known_models", return_value=[]), \
-         patch.object(a, "load_remotes", return_value={}):
-      raises("resolve_endpoint explains local and tailnet setup when none available",
-             lambda: a.resolve_endpoint("upscale"), "omarchy models use best upscale")
+         patch.object(a, "systemctl", side_effect=lambda *args: unit.update(ActiveState="active")), \
+         patch.object(a, "cmd_start", side_effect=fake_start) as starter:
+      for state in ("inactive", "activating"):
+        unit.clear()
+        unit["ActiveState"] = state
+        resolved_json, _, said = resolve()
+        check(f"resolve waits for a model that is {state}, with only its endpoint on stdout",
+              unit["started"] == ["nomos8k-sc-4x"] and resolved_json["label"] == "nomos8k-sc-4x"
+              and said == "Starting nomos8k-sc-4x\nStarted\n")
+      unit["ActiveState"] = "inactive"
+      starter.side_effect = a.LocalError("Not enough memory to start model")
+      with patch.object(sys, "stderr", io.StringIO()):
+        raises("resolve passes on why a model can't start", lambda: a.cmd_resolve(["upscale"]), "Not enough memory")
+    with patch.object(a, "known_models", return_value=[]):
+      raises("resolve says how to set up a model when there is none", lambda: a.cmd_resolve(["upscale"]), "omarchy models use best upscale")
   finally:
     proc.terminate()
     proc.wait(timeout=5)

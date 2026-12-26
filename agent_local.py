@@ -1577,6 +1577,8 @@ def validate_recipe(rid, recipe, runtimes, root=None, invalid_runtimes=()):
       errors.append(f"{where}.hardware[{index}].ram_class: measurements are per chip, not per RAM class")
     if "vram_class" in entry:
       errors.append(f"{where}.hardware[{index}].vram_class: measurements are per chip, not per VRAM class")
+    if "opt_in_ctx" in entry and entry["opt_in_ctx"] not in [v.get("ctx") for v in recipe.get("variant", []) if isinstance(v, dict)]:
+      errors.append(f"{where}.hardware[{index}].opt_in_ctx: must be the context of a variant")
     if not _safe_string(entry.get("gpu"), f"{where}.hardware[{index}].gpu", errors):
       continue
     if "platform" in entry and not _safe_string(entry.get("platform"), f"{where}.hardware[{index}].platform", errors):
@@ -2060,6 +2062,11 @@ def ordered_variants(recipe, gpu):
                 key=lambda v: (v.get("ctx") or 0, discrete and discrete_variant(v), v["peak_ram_gib"]), reverse=True)
 
 
+def opt_in_ctx(recipe, gpu):
+  """The context a recipe gives this chip only when `--ctx` asks for it, or 0."""
+  return next((hw["opt_in_ctx"] for hw in recipe.get("hardware", []) if hw.get("gpu") == gpu["family"] and "opt_in_ctx" in hw), 0)
+
+
 def pick_variant(recipe, profile, gpu, ctx=None):
   # The largest context first, and at the same context the larger setup (more streams, a bigger
   # prompt cache) where it fits, so a smaller machine falls back to the variant sized for it.
@@ -2071,6 +2078,8 @@ def pick_variant(recipe, profile, gpu, ctx=None):
     variants = [v for v in variants if v.get("ctx") == ctx]
     if not variants:
       raise LocalError(f"No measured variant with ctx {ctx} (have: {', '.join(str(v['ctx']) for v in recipe.get('variant', []) if v.get('ctx')) or 'none'})")
+  else:
+    variants = [v for v in variants if v.get("ctx") != opt_in_ctx(recipe, gpu)]
   if not discrete_gpu(gpu):
     variants = [v for v in variants if not discrete_variant(v)] or variants
   reasons = []
@@ -2106,6 +2115,11 @@ def local_held_vram_gib(gpu):
   return gib(held)
 
 
+def vram_room_gib(gpu):
+  """What a discrete card could give a model: its free VRAM and what stopping every local model would free."""
+  return free_memory(gpu)[1] + local_held_vram_gib(gpu)
+
+
 def roomy_variant(recipe, variant, profile, gpu, *, allow_shorter=False):
   """The variant to set up on a discrete card that something besides local models shares, such
   as the desktop it drives. Fit goes by the card's size, so the largest variant can fit a card
@@ -2114,7 +2128,7 @@ def roomy_variant(recipe, variant, profile, gpu, *, allow_shorter=False):
   can give. An explicitly requested context can only use variants at that context."""
   if not discrete_gpu(gpu) or variant["peak_gpu_gib"] <= 0:
     return variant
-  room = free_memory(gpu)[1] + local_held_vram_gib(gpu)
+  room = vram_room_gib(gpu)
   if variant["peak_gpu_gib"] <= room:
     return variant
   ctx = variant.get("ctx")
@@ -2303,6 +2317,7 @@ def recipe_listing(catalog, profile, running=(), experimental=False, retired=Fal
       rid in best_ids,
       cls_rank,
       specific_gpu,
+      own is gpu,
       bool(measured),
       (variant.get("ctx") or 0) if variant else 0,
       variant_memory_gib(variant) or 0,
@@ -2341,8 +2356,8 @@ def recipe_listing(catalog, profile, running=(), experimental=False, retired=Fal
     })
   # Only offer one build of each (kind, name) on a machine: keep the strongest fitting recipe
   # (non-hidden over experimental/retired, GPU over CPU, recommended over not, chip-specific
-  # runtime over vendor-wide, measured on this chip over unmeasured, then larger context and
-  # memory footprint) and hide the smaller/fallback builds unless already installed.
+  # runtime over vendor-wide, the strongest GPU over another, measured on this chip over
+  # unmeasured, then larger context and memory footprint) and hide the smaller/fallback builds unless already installed.
   winners = {}
   for row in rows:
     if not row["available"]:
@@ -4197,8 +4212,9 @@ def voice_variant(recipe, variant, profile, gpu, ctx):
   """Choose the largest setup that fits beside existing workloads."""
   available, gpu_free = free_memory(gpu)
   uma_free = _uma_vram_free_gib(gpu)
+  skipped = opt_in_ctx(recipe, gpu)
   for candidate in ordered_variants(recipe, gpu):
-    if ((not ctx or candidate.get("ctx") == ctx) and fits(candidate, profile, gpu)[0]
+    if ((candidate.get("ctx") == ctx if ctx else candidate.get("ctx") != skipped) and fits(candidate, profile, gpu)[0]
         and candidate["peak_gpu_gib"] <= gpu["memory_gib"]
         and _has_headroom(candidate, available, gpu_free, uma_free)):
       return candidate
@@ -5405,6 +5421,10 @@ def cmd_use(argv):
     say(f"Its largest setup needs {variant['peak_gpu_gib']:g} GiB of GPU memory. "
         f"Using the variant sized for {roomy['peak_gpu_gib']:g} GiB{context}.")
     variant = roomy
+  if not args.for_voice and discrete_gpu(gpu) and load_model(rid) is None and variant["peak_gpu_gib"] > (room := vram_room_gib(gpu)):
+    # Before the download: a first setup that couldn't start even with every local model stopped.
+    raise LocalError(f"{rid} needs {variant['peak_gpu_gib']:g} GiB of GPU memory, and other apps leave {floor_gib(room)} GiB. "
+                     "Close the ones using the GPU and try again.", short="Not enough GPU memory")
   measured_load = load_measurement(catalog, catalog.recipes[rid], profile, gpu).get("load_seconds")
   # Before a detached setup leaves this process, so polkit can still ask in the user's session.
   if not args.for_voice:
@@ -5633,6 +5653,9 @@ def _use_setup(rid, variant, args, catalog, profile, gpu, fresh, measured_load=N
   clear_installing(rid)
   prune_filesets(rid, fileset)
   if previous:
+    # The model runs by now: weights that can't be deleted wait for the next remove.
+    with contextlib.suppress(OSError):
+      prune_blobs({blob_path(record) for record in previous["files"]})
     prune_image(previous)
   refresh_list_cache(catalog, profile)
   write_status(catalog, profile)
@@ -7000,6 +7023,17 @@ def _remove_files(rid, setup_image=None, *, keep_blobs=None, keep_images=()):
   model_dir = os.path.join(data_dir(), "models", rid)
   if os.path.isdir(model_dir):
     shutil.rmtree(model_dir)
+  freed = prune_blobs(candidates)
+  kept_images = {other.get("image") for other in survivors}.union(keep_images)
+  images = []
+  for image in sorted(removed_images - kept_images):
+    if subprocess.run(["podman", "rmi", image], capture_output=True).returncode == 0:
+      images.append(image)
+  return freed, images
+
+
+def prune_blobs(candidates):
+  """Drop the weights no file set links any more, of `candidates`, or of them all with None."""
   freed = 0
   # A blob stays only while another recipe's files link it. A link from
   # outside the store, like the --seed copy it was set up from, isn't a
@@ -7023,12 +7057,7 @@ def _remove_files(rid, setup_image=None, *, keep_blobs=None, keep_images=()):
       if info.st_nlink == 1:
         freed += info.st_size
       os.unlink(path)
-  kept_images = {other.get("image") for other in survivors}.union(keep_images)
-  images = []
-  for image in sorted(removed_images - kept_images):
-    if subprocess.run(["podman", "rmi", image], capture_output=True).returncode == 0:
-      images.append(image)
-  return freed, images
+  return freed
 
 
 def cmd_profile(argv):
@@ -8664,182 +8693,34 @@ def cmd_dismiss(argv):
   return 0
 
 
-RESOLVE_NETWORK_TTL_MS = 15_000
-
-
-def _remote_kind_candidates(kind, host_filter=None, recipe_filter=None):
-  """Paired, online, active remote models of `kind` from network.json."""
-  remotes = load_remotes()
-  if not remotes:
-    return []
-  network = load_network()
-  now_ms = int(time.time() * 1000)
-  updated_ms = int(network.get("updated_ms") or 0)
-  if not network.get("models") or (now_ms - updated_ms) > RESOLVE_NETWORK_TTL_MS:
-    try:
-      network = write_network()
-    except Exception as err:
-      if host_filter:
-        raise LocalError(f"Could not refresh tailnet status for {host_filter}: {err}") from err
-      return []
-  found = []
-  for model in network.get("models", {}).values():
-    if not isinstance(model, dict) or model.get("kind") != kind:
-      continue
-    host = model.get("host", "")
-    rid = model.get("recipe", "")
-    if host_filter and host != host_filter:
-      continue
-    if recipe_filter and rid != recipe_filter:
-      continue
-    remote = remotes.get(host)
-    if not remote or not model.get("paired") or model.get("dns") != remote.get("dns"):
-      continue
-    if not connected(remote, rid):
-      continue
-    if model.get("offline") or model.get("unit") != "active":
-      continue
-    keyless = bool(remote.get("keyless"))
-    kpath = "" if keyless else remote_key_path(host)
-    if not keyless and not (_read(kpath) or ""):
-      continue
-    found.append({
-      "label": f"{host}/{rid}",
-      "kind": kind,
-      "endpoint": model["endpoint"],
-      "key_file": kpath,
-      "keyless": keyless,
-      "remote": True,
-      "ram_total_gib": model.get("ram_total_gib") or 0,
-    })
-  found.sort(key=lambda item: (-item["ram_total_gib"], item["label"]))
-  return found
-
-
-def _local_kind_candidates(kind, recipe_filter=None):
-  """Installed local models of `kind`, returning (ready, inactive) lists."""
-  ready, inactive = [], []
-  kpath = key_path()
-  has_key = bool(_read(kpath))
-  for rid in known_models():
-    manifest = load_model(rid)
-    if not manifest or manifest_kind(manifest) != kind:
-      continue
-    if recipe_filter and rid != recipe_filter:
-      continue
-    state = unit_props(rid, "ActiveState").get("ActiveState", "inactive") or "inactive"
-    removing = bool(_read(removing_path(rid)))
-    is_warming = state == "active" and warming(rid)
-    is_ready = state == "active" and not removing and not is_warming and has_key
-    entry = {
-      "label": rid,
-      "kind": kind,
-      "endpoint": endpoint(rid),
-      "key_file": kpath if is_ready else "",
-      "keyless": False,
-      "remote": False,
-      "discrete": manifest_discrete_gpu(manifest),
-      "starting": not removing and (state in ("activating", "reloading") or is_warming),
-    }
-    if is_ready:
-      ready.append(entry)
-    elif not removing:
-      inactive.append(entry)
-  return ready, inactive
-
-
-def resolve_endpoint(kind, model=None, host=None, local_only=False):
-  """Choose an active local or paired tailnet endpoint for `kind`.
-
-  When both a local integrated GPU model and a paired remote model are active,
-  prefer the remote machine's firepower unless --local or --model is given.
-  """
-  if kind not in KINDS:
-    raise LocalError(f"Unknown model kind: {kind} (expected one of {', '.join(KINDS)})")
-  if model and host:
-    raise LocalError("Use either --model or --host, not both")
-  if model and local_only and "/" in model:
-    raise LocalError("--local cannot be combined with a remote host/recipe model")
-  if host and local_only:
-    raise LocalError("Use either --host or --local, not both")
-
-  if model:
-    if "/" in model:
-      target_host, target_rid = split_remote_id(model)
-      record = resolve_remote(model, running_only=True)
-      if record.get("kind") != kind:
-        raise LocalError(f"{model} is a {record.get('kind', 'text')} model, not {kind}")
-      remote = load_remotes().get(target_host) or {}
-      keyless = bool(remote.get("keyless"))
-      kpath = "" if keyless else remote_key_path(target_host)
-      if not keyless and not (_read(kpath) or ""):
-        raise LocalError(f"No API key saved for {target_host}. Re-pair with: omarchy models pair {target_host}")
-      return {
-        "label": f"{target_host}/{target_rid}",
-        "kind": kind,
-        "endpoint": record["endpoint"],
-        "key_file": kpath,
-        "keyless": keyless,
-        "remote": True,
-      }
-    if not ID_RE.match(model):
-      raise LocalError(f"Invalid recipe id: {model}")
-    active, inactive = _local_kind_candidates(kind, recipe_filter=model)
-    if active:
-      return active[0]
-    if inactive:
-      if inactive[0]["starting"]:
-        raise LocalError(f"{model} is still starting. Try again in a moment.")
-      raise LocalError(f"{model} is stopped. Start it with: omarchy models start {model}")
-    raise LocalError(f"{model} is not an installed {kind} model. Set one up with: omarchy models use {model}")
-
-  if host:
-    if not HOST_RE.match(host):
-      raise LocalError(f"Invalid host name: {host}")
-    matches = _remote_kind_candidates(kind, host_filter=host)
-    if not matches:
-      raise LocalError(f"No active paired {kind} model on {host}. Check: omarchy models network")
-    return matches[0]
-
-  local_active, local_inactive = _local_kind_candidates(kind)
-  if any(item["discrete"] for item in local_active):
-    return next(item for item in local_active if item["discrete"])
-  remote_active = [] if local_only else _remote_kind_candidates(kind)
-
-  if remote_active:
-    return remote_active[0]
-  if local_active:
-    return local_active[0]
-  if local_inactive:
-    rid = local_inactive[0]["label"]
-    if local_inactive[0]["starting"]:
-      raise LocalError(f"{kind.capitalize()} model {rid} is still starting. Try again in a moment.")
-    raise LocalError(f"{kind.capitalize()} model {rid} is stopped. Start it with: omarchy models start {rid}")
-  raise LocalError(
-    f"No {kind} model is running locally or paired on your tailnet. "
-    f"Run: omarchy models use best {kind}  (or: omarchy models pair <host>)"
-  )
-
-
 def cmd_resolve(argv):
   parser = argparse.ArgumentParser(
     prog="omarchy-local-ai resolve",
-    description="Resolve an active local or paired tailnet endpoint for a model kind as JSON",
+    description="Print the endpoint of a model on this machine as JSON, starting the model if it isn't running",
   )
   parser.add_argument("kind", choices=KINDS)
-  parser.add_argument("--model", help="Target local <recipe> or paired <host>/<recipe>")
-  parser.add_argument("--host", help="Target an active paired model on <host>")
-  parser.add_argument("--local", action="store_true", help="Use a local model only")
+  parser.add_argument("--model", help="the model to use (default: a running one, else the first set up)")
   args = parser.parse_args(argv)
-  target = resolve_endpoint(args.kind, model=args.model, host=args.host, local_only=args.local)
-  print(json.dumps({
-    "label": target["label"],
-    "kind": target["kind"],
-    "endpoint": target["endpoint"],
-    "key_file": target["key_file"],
-    "keyless": target["keyless"],
-    "remote": target["remote"],
-  }))
+
+  def running(rid):
+    return unit_props(rid, "ActiveState").get("ActiveState") == "active"
+
+  rids = [rid for rid in known_models() if manifest_kind(load_model(rid)) == args.kind and args.model in (None, rid)]
+  if not rids:
+    if args.model:
+      raise LocalError(f"{args.model} is not an installed {args.kind} model. Set one up with: omarchy models use {args.model}")
+    raise LocalError(f"No {args.kind} model is set up. Run: omarchy models use best {args.kind}")
+  rid = next(filter(running, rids), rids[0])
+  if not running(rid):
+    # What the start says goes to stderr: stdout is the endpoint's.
+    with contextlib.redirect_stdout(sys.stderr):
+      say(f"Starting {rid}")
+      if cmd_start([rid]) == 0:
+        # Waits for a start systemd was already making, which cmd_start leaves to it.
+        systemctl("start", unit_name(rid))
+    if not running(rid):
+      raise LocalError(f"{rid} didn't start. See why with: omarchy models logs {rid}")
+  print(json.dumps({"label": rid, "endpoint": endpoint(rid), "key_file": key_path()}))
   return 0
 
 

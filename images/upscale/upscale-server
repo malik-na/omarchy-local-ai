@@ -70,6 +70,7 @@ from email.policy import default as email_policy
 import hmac
 import http.server
 import json
+import select
 import shutil
 import signal
 import subprocess
@@ -85,6 +86,7 @@ MAX_WEBP_EDGE = 16383
 MAX_INFLIGHT_REQUESTS = 2
 HEADER_TIMEOUT_SECONDS = 10
 REQUEST_TIMEOUT_SECONDS = 600
+DISCONNECT_POLL_SECONDS = 0.1
 VALID_SCALES = (2, 3, 4)
 FORMAT_MIME = {
   "png": "image/png",
@@ -207,6 +209,32 @@ def _identify_dims(path: str) -> tuple[int, int]:
     return 0, 0
 
 
+def client_gone_check(sock):
+  """Return a function that tells whether the client has closed its end of sock."""
+  hangup = select.poll()
+  hangup.register(sock, select.POLLRDHUP)
+  return lambda: bool(hangup.poll(0))
+
+
+def run_for_client(cmd: list[str], client_gone, timeout: float) -> subprocess.CompletedProcess:
+  """Run cmd to completion, killing it and raising ConnectionAbortedError if the client leaves meanwhile."""
+  deadline = time.monotonic() + timeout
+  with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace") as proc:
+    try:
+      while True:
+        try:
+          stdout, stderr = proc.communicate(timeout=DISCONNECT_POLL_SECONDS)
+          return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+        except subprocess.TimeoutExpired:
+          if client_gone():
+            raise ConnectionAbortedError("client disconnected") from None
+          if time.monotonic() > deadline:
+            raise subprocess.TimeoutExpired(cmd, timeout) from None
+    except BaseException:
+      proc.kill()
+      raise
+
+
 class UpscaleEngine:
   def __init__(self, binary: str, model_dir: str, model_name: str, alias: str,
                default_scale: int, tile_size: int, gpu_id: str | None, multi_scale: bool = False):
@@ -229,7 +257,7 @@ class UpscaleEngine:
       "tile_size": self.tile_size,
     }
 
-  def upscale(self, data: bytes, params: dict[str, str]) -> tuple[bytes, str, int, int, float]:
+  def upscale(self, data: bytes, params: dict[str, str], client_gone) -> tuple[bytes, str, int, int, float]:
     ext = sniff_ext(data)
     if not ext:
       raise ValueError("Unsupported image format; expected PNG, JPEG, or WebP")
@@ -252,7 +280,10 @@ class UpscaleEngine:
       raise ValueError("max_edge cannot be combined with width or height")
     quality = _int_param(params, "quality", 1, 100, 93)
 
-    with self._lock:
+    while not self._lock.acquire(timeout=DISCONNECT_POLL_SECONDS):
+      if client_gone():
+        raise ConnectionAbortedError("client disconnected")
+    try:
       t0 = time.monotonic()
       with tempfile.TemporaryDirectory(prefix="upscale-", dir="/tmp") as tmpdir:
         in_path = os.path.join(tmpdir, f"in.{ext}")
@@ -264,7 +295,7 @@ class UpscaleEngine:
         upscale_in = in_path
         if ext in ("webp", "jpg") and magick:
           upscale_in = os.path.join(tmpdir, "in_conv.png")
-          subprocess.run([*magick, in_path, "-auto-orient", f"PNG:{upscale_in}"], check=True, capture_output=True, timeout=60)
+          run_for_client([*magick, in_path, "-auto-orient", f"PNG:{upscale_in}"], client_gone, timeout=60).check_returncode()
 
         in_w, in_h = _identify_dims(upscale_in)
         if in_w <= 0 or in_h <= 0:
@@ -325,7 +356,7 @@ class UpscaleEngine:
         if self.gpu_id is not None:
           cmd += ["-g", self.gpu_id]
 
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=REQUEST_TIMEOUT_SECONDS)
+        res = run_for_client(cmd, client_gone, timeout=REQUEST_TIMEOUT_SECONDS)
         if res.returncode != 0 or not os.path.isfile(raw_out):
           detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip().splitlines()[-1]
           raise RuntimeError(f"upscaler failed: {detail[:240]}")
@@ -345,41 +376,43 @@ class UpscaleEngine:
           else:
             geom = f"x{target_h}"
           stage_png = os.path.join(tmpdir, "out_resized.png")
-          subprocess.run(
+          run_for_client(
             [*magick, raw_out, "-colorspace", "RGB", "-filter", "Lanczos",
              "-resize", geom, "-colorspace", "sRGB", f"PNG:{stage_png}"],
-            check=True, capture_output=True, timeout=120,
-          )
+            client_gone, timeout=120,
+          ).check_returncode()
 
         final_path = stage_png
         if fmt == "webp":
           final_path = os.path.join(tmpdir, "out.webp")
           if shutil.which("cwebp"):
-            subprocess.run(
+            run_for_client(
               ["cwebp", "-quiet", "-q", str(quality), "-m", "6", "-sharp_yuv", "-o", final_path, "--", stage_png],
-              check=True, capture_output=True, timeout=120,
-            )
+              client_gone, timeout=120,
+            ).check_returncode()
           elif magick:
-            subprocess.run(
+            run_for_client(
               [*magick, stage_png, "-define", "webp:method=6", "-define", "webp:use-sharp-yuv=true",
                "-quality", str(quality), final_path],
-              check=True, capture_output=True, timeout=120,
-            )
+              client_gone, timeout=120,
+            ).check_returncode()
           else:
             raise RuntimeError("cwebp or ImageMagick is required for WebP output")
         elif fmt == "jpg":
           if not magick:
             raise RuntimeError("ImageMagick is required for JPEG output")
           final_path = os.path.join(tmpdir, "out.jpg")
-          subprocess.run(
+          run_for_client(
             [*magick, stage_png, "-background", "black", "-alpha", "remove", "-alpha", "off",
              "-quality", str(quality), "-sampling-factor", "4:2:0", "-interlace", "Plane", final_path],
-            check=True, capture_output=True, timeout=120,
-          )
+            client_gone, timeout=120,
+          ).check_returncode()
 
         out_w, out_h = _identify_dims(final_path)
         out_bytes = Path(final_path).read_bytes()
         return out_bytes, FORMAT_MIME[fmt], out_w, out_h, time.monotonic() - t0
+    finally:
+      self._lock.release()
 
 
 class UpscaleHTTPServer(http.server.ThreadingHTTPServer):
@@ -533,9 +566,13 @@ def make_handler(engine: UpscaleEngine, api_key: str):
           image_bytes = body
 
         try:
-          out_bytes, mime, out_w, out_h, elapsed = engine.upscale(image_bytes, params)
+          out_bytes, mime, out_w, out_h, elapsed = engine.upscale(image_bytes, params, client_gone_check(self.connection))
         except ValueError as err:
           self._send_json(400, {"error": str(err)})
+          return
+        except ConnectionAbortedError:
+          self.log_message("client disconnected; upscale stopped")
+          self.close_connection = True
           return
         except Exception as err:
           self._send_json(500, {"error": str(err)})

@@ -12,5 +12,6 @@ checked = [
   "Isolation: read-only root and weights, no effective capabilities, no-new-privileges and no outbound HTTPS on the engine's internal Podman network.",
   "Authentication: /v1/models, the status endpoint and /v1/images/generations returned 401 without the key or with a wrong one and 200 with it, and the key is in neither PID 1's arguments nor its environment.",
   "Media: on a Strix Halo, FLUX.2 Klein and Z-Image Turbo made 1024x1024 images, and MiniMax H3 made two 864x480, 56-frame clips with VP9 video and Opus sound. Not run on an Intel GPU.",
+  "NVIDIA: on an RTX 5090 Laptop through CDI (driver 620.85.02), FLUX.2 Klein made clean 1024x1024 images, also with --offload-to-cpu --max-vram 5 and with fp16, bf16 and cooperative matrices off. With --max-vram, sd-server sometimes segfaults as it stops, after the image is returned: 1 of 3 stops here, 3 of 50 on an RTX 4090.",
   "Lifecycle: the server exited 0 within a second of SIGTERM after generation.",
 ]
