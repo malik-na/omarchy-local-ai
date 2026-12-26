@@ -1,6 +1,7 @@
 # The voice server with its transcriber on the Snapdragon X2's NPU (arm64), on the HexEngine image. Speech,
 # voice activity and turn detection stay on the CPU, as in voice-lite.
-ARG BASE=localhost/hexengine-src
+# 0.3.2-345
+ARG BASE=ghcr.io/omacom/omarchy-local-ai/hexengine@sha256:e74ba39f7a9763f3c66dc1b952abe3c2406f08719f976c61c3221d4089867d0b
 ARG BUILD=voice-npu-1
 FROM ${BASE}
 
