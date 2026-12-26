@@ -1152,6 +1152,8 @@ def main() -> int:
 
   available_threads = detect_threads()
   threads = min(args.threads, available_threads) if args.threads > 0 else available_threads
+  # Until the server runs, a stop has to end the load: as PID 1, nothing else would.
+  signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
   engine = VoiceEngine(Path(args.models), threads=threads, alias=args.alias,
                        tts_backend=args.tts, tts_language=tts_language,
                        stt_backend=args.stt, stt_language=stt_language,
@@ -1173,8 +1175,6 @@ def main() -> int:
     server.serve_forever()
   finally:
     server.server_close()
-    if hasattr(engine.stt, "close"):
-      engine.stt.close()
   return 0
 
 

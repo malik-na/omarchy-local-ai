@@ -15,4 +15,4 @@ COPY voice-lite/voice_npu.py /usr/bin/voice_npu.py
 
 ENV PATH="/opt/venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 EXPOSE 8086
-CMD ["voice-server", "--host", "0.0.0.0", "--port", "8086", "--models", "/models"]
+CMD ["voice-server", "--host", "0.0.0.0", "--port", "8086", "--models", "/models", "--stt", "hexengine", "--stt-language", "en"]
