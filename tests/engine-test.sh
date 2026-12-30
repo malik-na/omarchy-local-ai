@@ -558,6 +558,24 @@ check("the Apple GPU on Linux is one unified GPU named by its chip, on any Apple
       str(apple))
 check("a runtime runs on the apple vendor and no other",
       a.runtime_supports(dict(runtime, gpus=["apple"]), apple[0]) and not a.runtime_supports(dict(runtime, gpus=["amd"]), apple[0]))
+# Sysfs can be visible in a container that cannot open the host's render device.
+node_dir = str(drm / "dri")
+missing = a.apple_gpus(64, str(drm), str(drm), dev_dri=node_dir)[0]
+check("a missing render node leaves the Apple chip visible with the device path",
+      missing["family"] == "apple-m1-max" and "renderD130" in missing.get("issue", ""))
+apple_catalog = SimpleNamespace(recipes={"test": {"runtime": "vk"}}, runtimes={"vk": dict(runtime, gpus=["apple"])})
+check("a missing Apple render node rules out an otherwise supported recipe",
+      a.compatibility(apple_catalog, "test", {}, missing) == (None, missing["issue"]))
+with patch.object(a.os, "open", side_effect=PermissionError("blocked by the device policy")) as opened:
+  denied = a.apple_gpus(64, str(drm), str(drm), dev_dri=node_dir)[0]
+  check("a refused read-write open blocks a recommendation",
+        "renderD130" in denied.get("issue", "") and opened.call_args.args[1] & os.O_RDWR)
+with patch.object(a.os, "open", return_value=42), patch.object(a.os, "close") as closed, \
+     patch.object(a.fcntl, "ioctl", side_effect=OSError("unsupported query")):
+  legacy = a.apple_gpus(64, str(drm), str(drm), dev_dri=node_dir)[0]
+  check("an unsupported optional reclaim query still allows an accessible Apple GPU",
+        not legacy.get("issue") and not legacy["apple_reclaimable"])
+  closed.assert_called_once_with(42)
 with patch.object(a, "_read", side_effect=lambda p, d="": "aurora.mem_limit_pct=75 aurora.client_mem_limit_pct=75" if p == "/proc/cmdline" else d):
   check("a raised aurora memory limit widens what the Apple GPU addresses",
         a.apple_gpus(64, str(drm), str(drm))[0]["memory_gib"] == 48)
@@ -688,8 +706,7 @@ with tempfile.TemporaryDirectory() as m4_dir:
     clamped = a.apple_gpus(32.0, str(drm_g16), str(drm_g16))[0]
   check("client_limit exceeding device limit in sysfs is clamped to device limit",
         clamped["device_memory_gib"] == 16.0 and clamped["memory_gib"] == 16.0, str(clamped))
-  check("missing render node leaves _apple_has_idle_vm_reclaim as None",
-        a._apple_has_idle_vm_reclaim(str(drm_g16 / "missing-render")) is None and a._apple_has_idle_vm_reclaim("") is None)
+  check("the sysfs-only probe has no reclaim answer", a._apple_has_idle_vm_reclaim("") is None)
 
 # Non-card0 DRM layout: card0/renderD128 is a display/other device, while card2/renderD130 is aurora
 # with writable gpu_mem_limit_pct. Runtime raise works with zero reboot.

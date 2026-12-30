@@ -923,13 +923,11 @@ def _tighter_apple_limit(a, b):
 
 def _apple_has_idle_vm_reclaim(render_node):
   """Ask the AGX driver via DRM_IOCTL_ASAHI_GET_PARAMS whether user VMs reclaim idle memory
-  (DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM). Returns True/False on success, or None if unavailable."""
+  (DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM). An unavailable query returns None. Failure to open
+  the render node read-write means that the runtime cannot use it, so let the caller know."""
   if not render_node:
     return None
-  try:
-    fd = os.open(render_node, os.O_RDONLY | os.O_CLOEXEC)
-  except OSError:
-    return None
+  fd = os.open(render_node, os.O_RDWR | os.O_CLOEXEC)
   try:
     buf = ctypes.create_string_buffer(ASAHI_GET_PARAMS_SIZE)
     req = struct.pack("=IIQQ", 0, 0, ctypes.addressof(buf), len(buf))
@@ -1050,7 +1048,13 @@ def apple_gpus(ram_gib, drm_root=None, compat_root="/proc/device-tree", dev_dri=
     if driver not in APPLE_GPU_DRIVERS:
       continue
     boot_limits = driver != "drm_aurora"
-    reclaimable = bool(_apple_has_idle_vm_reclaim(os.path.join(dev_dri, render)) if dev_dri else False)
+    node = os.path.join(dev_dri, render) if dev_dri else None
+    issue = ""
+    try:
+      reclaimable = bool(_apple_has_idle_vm_reclaim(node))
+    except OSError as error:
+      reclaimable = False
+      issue = f"Apple GPU detected but can't open {node} for reading and writing: {error.strerror or error}"
     memory_path = os.path.join(device, "gpu_memory")
     memory = apple_gpu_memory(memory_path, reclaimable=reclaimable)
     limit_path = os.path.join(device, APPLE_LIMIT_NAME)
@@ -1086,6 +1090,7 @@ def apple_gpus(ram_gib, drm_root=None, compat_root="/proc/device-tree", dev_dri=
       "apple_memory_sysfs": memory_path,
       "apple_limit_sysfs": limit_path if writable_limit else "",
       "apple_reclaimable": reclaimable,
+      "issue": issue,
       "sysfs": "",
     })
     break
