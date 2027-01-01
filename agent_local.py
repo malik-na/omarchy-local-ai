@@ -942,14 +942,15 @@ def _apple_has_idle_vm_reclaim(render_node):
     os.close(fd)
 
 
-def apple_gpu_memory(path, reclaimable=False):
+def apple_gpu_memory(path, reclaimable=False, *, raised=False):
   """The Asahi driver's GPU memory accounting, from sysfs: (device-wide limit, per-client limit,
   committed bytes), or None on a kernel that does not expose it. `user_committed` plus
   `kernel_resident` is what the GPU already holds across all clients; `user_kept` is memory the
   kernel keeps for a client but can reclaim, so it is not counted. On kernels with separate
   unreclaimable limits (where `limit` / `client_limit` are 0 for reclaimable VMs while
   `unreclaimable_limit` / `client_unreclaimable_limit` bound non-reclaimable allocations),
-  backends without IDLE_VM_RECLAIM enforce the tighter limits."""
+  backends without IDLE_VM_RECLAIM enforce the tighter limits. For a projected raise, keep
+  the full charge instead of deriving it from the room under the current limits."""
   values = {}
   for line in _read(path).splitlines():
     name, _, value = line.partition(" ")
@@ -961,7 +962,7 @@ def apple_gpu_memory(path, reclaimable=False):
   client_limit = values["client_limit"]
   kernel = values.get("kernel_resident", 0)
   used = values.get("user_committed", 0) + kernel
-  if not reclaimable and ("unreclaimable_limit" in values or "client_unreclaimable_limit" in values):
+  if not raised and not reclaimable and ("unreclaimable_limit" in values or "client_unreclaimable_limit" in values):
     unrec_limit = values.get("unreclaimable_limit", 0)
     unrec_client = values.get("client_unreclaimable_limit", 0)
     unrec_used = values.get("user_unreclaimable", values.get("user_committed", 0)) + kernel
@@ -4470,7 +4471,9 @@ def free_memory(gpu, raised=False):
     # already holds across all clients. A new client may address its own limit, and all clients
     # together only what the device has left; `available` still guards host RAM, and unrelated
     # tmpfs is not charged to the GPU.
-    memory = apple_gpu_memory(gpu.get("apple_memory_sysfs", ""), reclaimable=gpu.get("apple_reclaimable", False))
+    # Writing gpu_mem_limit_pct sets both limits alike. All commitments then count against
+    # the new limit, even when only unreclaimable buffers were capped before the write.
+    memory = apple_gpu_memory(gpu.get("apple_memory_sysfs", ""), reclaimable=gpu.get("apple_reclaimable", False), raised=raised)
     if raised:
       used = gib(memory[2]) if memory else 0
       gpu_free = min(available, max(0.0, gpu["max_memory_gib"] - used))

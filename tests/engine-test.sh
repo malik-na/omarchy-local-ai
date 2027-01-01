@@ -944,6 +944,31 @@ for peak, used, want, what in ((20, 2, True, "a model the raised limit holds sta
 with patch.object(a, "apple_gpu_memory", return_value=None), patch.object(a, "meminfo", return_value={"MemAvailable": 24 * 2**30}):
   fit = a.start_fit({"variant": {"peak_ram_gib": 21, "peak_gpu_gib": 21}, "gpu": "apple-m1-pro"}, reboot_profile)
   check("start_fit uses the writable limit even without GPU accounting", fit[0], str(fit))
+
+
+def check_apple_limit_projection():
+  # A percentage write applies to all commitments, even when the old limit only counted a subset.
+  apple_ledger = Path(os.environ["HOME"]) / "gpu_memory"
+  with patch.object(a, "meminfo", return_value={"MemAvailable": 22 * 2**30}):
+    for limit, client, unrec, committed, unrec_used, current, peak, free in (
+        (0, 16, 21, 8, 1, 16, 20, 15),  # Only unreclaimable allocations are capped at boot.
+        (8, 8, 8, 11, 11, 0, 14, 12),  # Commitments can also exceed a lowered limit.
+    ):
+      apple_ledger.write_text(
+          f"limit {limit * 2**30}\nclient_limit {limit * 2**30}\nuser_committed {committed * 2**30}\nkernel_resident {2**30}\n"
+          f"unreclaimable_limit {unrec * 2**30}\nclient_unreclaimable_limit {client * 2**30}\nuser_unreclaimable {unrec_used * 2**30}\n")
+      gpu = dict(reboot_gpu, memory_gib=client, device_memory_gib=unrec, max_memory_gib=24, apple_memory_sysfs=str(apple_ledger))
+      profile = dict(reboot_profile, ram_gib=32, gpus=[gpu])
+      check(f"the current {client} GiB client limit applies before raising the Apple GPU limit",
+            a.free_memory(gpu) == (22, current))
+      check(f"raising the Apple GPU limit leaves exactly {free} GiB available",
+            a.free_memory(gpu, raised=True) == (22, free))
+      fit = a.start_fit({"variant": {"peak_ram_gib": peak, "peak_gpu_gib": peak}, "gpu": "apple-m1-pro"}, profile)
+      check(f"raising the Apple GPU limit counts all {committed} GiB committed plus kernel memory",
+            not fit[0] and f"only {free:.1f} GiB free" in fit[1], str(fit))
+
+
+check_apple_limit_projection()
 held_root = Path(os.environ["HOME"]) / "apple-held"
 (held_root / "cg" / "unit").mkdir(parents=True)
 (held_root / "cg" / "unit" / "memory.stat").write_text("anon 268435456\n")
